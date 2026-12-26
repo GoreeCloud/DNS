@@ -49,7 +49,7 @@ pub fn with_options(m: message.Message, options: List[message.EdnsOption]) -> me
 
 fn reply(to: message.Message, rcode: Int, extended: Int) -> message.Message {
     let h = to.header
-    // Nothing here is checked with DNSSEC and nothing is our own, so neither AD nor AA is ever set.
+    // Nothing here is our own, so AA is never set. AD is only set in `respond`.
     return message.Message {
         header: message.Header {
             id: h.id, response: true, opcode: 0, authoritative: false, truncated: false, recursion_desired: h.recursion_desired,
@@ -99,9 +99,10 @@ pub fn key(m: message.Message) -> Text! {
 pub struct Sent { pub packet: Text, id: Int, name: List[Text], qtype: Int }
 
 // The question for another server. Nothing of the asker goes with it except what is asked: no address, no options. `id` and `coins`
-// have to be random. `coins` mixes capital letters into the name, which an honest server repeats, so that a stranger
+// have to be random. `checks` says that the other server is our own validator, which is asked to say whether the answer is
+// proven. `coins` mixes capital letters into the name, which an honest server repeats, so that a stranger
 // has more to guess. It needs 32 bytes.
-pub fn ask(m: message.Message, id: Int, coins: Text) -> Sent! {
+pub fn ask(m: message.Message, id: Int, coins: Text, checks: Bool) -> Sent! {
     let q = m.queries[0]
     var name: List[Text] = []
     var turn = 0
@@ -120,7 +121,7 @@ pub fn ask(m: message.Message, id: Int, coins: Text) -> Sent! {
     let out = message.Message {
         header: message.Header {
             id: id, response: false, opcode: 0, authoritative: false, truncated: false, recursion_desired: true,
-            recursion_available: false, authentic_data: false, checking_disabled: m.header.checking_disabled, rcode: 0
+            recursion_available: false, authentic_data: checks, checking_disabled: m.header.checking_disabled, rcode: 0
         },
         queries: [message.Query { name: name, qtype: q.qtype, qclass: 1 }], answers: [], authority: [], additional: [],
         edns: Option.Some(message.Edns { udp_size: UDP_SIZE, extended_rcode: 0, version: 0, dnssec_ok: wants_dnssec(m), options: [] })
@@ -143,18 +144,35 @@ pub fn Sent.answer(s: Sent, packet: Text, exact: Bool) -> Option[message.Message
 // Whether another server should be asked instead. "There is no such name" is a good answer.
 pub fn is_useful(m: message.Message) -> Bool = (m.header.rcode == 0 or m.header.rcode == NAME_ERROR) and m.edns.map(fn(e) = e.extended_rcode).otherwise(0) == 0
 
-// What is kept of an answer.
-pub struct Kept { rcode: Int, answers: List[message.Record], authority: List[message.Record], additional: List[message.Record], pub ttl: Int }
+// Why our validator refused an answer, as one of the numbers of RFC 8914 that are about DNSSEC. None if it is something else.
+pub fn refused_because(m: message.Message) -> Int? {
+    if m.header.rcode != SERVER_FAILURE { return Option.None }
+    for o in m.edns.map(fn(e) = e.options).otherwise([]) {
+        if o.code == EXPLANATION and o.data.len >= 2 {
+            let why = o.data.byte(0) * 256 + o.data.byte(1)
+            if why >= 6 and why <= 12 { return Option.Some(why) }
+        }
+    }
+    return Option.None
+}
+const EXPLANATION = 15
+
+// What is kept of an answer. `proven`: our validator has checked every record of it. `why`: what was wrong with the proof.
+pub struct Kept { proven: Bool, why: Int?, rcode: Int, answers: List[message.Record], authority: List[message.Record], additional: List[message.Record], pub ttl: Int }
 
 // Every server failed. That is remembered for a moment too, so that nobody asks the same again and again (RFC 9520).
-pub fn failed() -> Kept = Kept { rcode: SERVER_FAILURE, answers: [], authority: [], additional: [], ttl: 2 }
+pub fn failed() -> Kept = Kept { proven: false, why: Option.None, rcode: SERVER_FAILURE, answers: [], authority: [], additional: [], ttl: 2 }
+
+// The answer is there, but its proof is wrong. Asking somebody else would only be a way around the check.
+pub fn unproven(why: Int) -> Kept = Kept { proven: false, why: Option.Some(why), rcode: SERVER_FAILURE, answers: [], authority: [], additional: [], ttl: 5 }
 
 const DAY = 86400
 const HOUR = 3600
 
 // Takes over what belongs to the question: records of the name that was asked, and of those that it is an alias for. Whatever
-// else a server adds to its answers is left out.
-pub fn keep(m: message.Message, to: message.Message) -> Kept! {
+// else a server adds to its answers is left out. `checks`: it comes from our own validator. What anybody else says about proof does
+// not count.
+pub fn keep(m: message.Message, to: message.Message, checks: Bool) -> Kept! {
     let q = to.queries[0]
     var names = Set.of([try key_of(q.name)])
     var parents: Set[Text] = Set.new()
@@ -168,15 +186,18 @@ pub fn keep(m: message.Message, to: message.Message) -> Kept! {
         }
     }
     var answers: List[message.Record] = []
+    var strange = false
     let secure = wants_dnssec(to)
     for r in m.answers {
         let owner = try key_of(r.name)
         let own = names.has(owner) or (parents.has(owner) and (r.rtype == 39 or r.rtype == 46))
+        if not own { strange = true }
         if own and wanted(r, q.qtype, secure) { answers.push(r) }
     }
     let authority = m.authority.filter(fn(r) = wanted(r, q.qtype, secure))
     let additional = m.additional.filter(fn(r) = r.rtype != 250 and wanted(r, q.qtype, secure))
-    return Kept { rcode: m.header.rcode, answers: answers, authority: authority, additional: additional, ttl: lifetime(m.header.rcode, q.qtype, answers, authority) }
+    let proven = checks and m.header.authentic_data and not to.header.checking_disabled and not strange
+    return Kept { proven: proven, why: Option.None, rcode: m.header.rcode, answers: answers, authority: authority, additional: additional, ttl: lifetime(m.header.rcode, q.qtype, answers, authority) }
 }
 
 // Whether a name in full is below another one, at the border of a label.
@@ -221,11 +242,35 @@ fn dressed(name: List[Text], asked: List[Text]) -> List[Text]! {
     return out
 }
 
+// The same for the names in record data. A server often repeats the letters of the question there too. Capital letters make no
+// difference to a signature over these types (RFC 4034 section 6.2).
+fn dressed_data(r: message.Record, asked: List[Text]) -> Text! {
+    let before = if r.rtype == 15 { 2 } else { if r.rtype == 33 { 6 } else { 0 } }
+    let count = if r.rtype == 6 { 2 } else { if [2, 5, 12, 15, 33, 39].contains(r.rtype) { 1 } else { 0 } }
+    if count == 0 or r.data.len <= before { return r.data }
+    var out = r.data.slice(0, before)
+    var at = before
+    for i in 0..count {
+        var name: List[Text] = []
+        while at < r.data.len and r.data.byte(at) != 0 {
+            let next = at + 1 + r.data.byte(at)
+            if next >= r.data.len { return r.data }
+            name.push(r.data.slice(at + 1, next))
+            at = next
+        }
+        at += 1
+        if at > r.data.len { return r.data }
+        out += try message.name_wire(try dressed(name, asked))
+    }
+    return out + r.data.slice(at, r.data.len)
+}
+
 fn aged(l: List[message.Record], asked: List[Text], age: Int) -> List[message.Record]! {
     var out: List[message.Record] = []
     for r in l {
         var new = r
         new.name = try dressed(r.name, asked)
+        new.data = try dressed_data(r, asked)
         new.ttl = if r.ttl > age { r.ttl - age } else { 0 }
         out.push(new)
     }
@@ -234,7 +279,18 @@ fn aged(l: List[message.Record], asked: List[Text], age: Int) -> List[message.Re
 
 // The answer for the asker, from what was kept `age` seconds ago.
 pub fn respond(to: message.Message, kept: Kept, age: Int, tcp: Bool) -> Text! {
+    // Whoever knows the mark, or wants the records of DNSSEC, is told that the answer is proven (RFC 6840 section 5.8).
     var out = reply(to, kept.rcode, 0)
+    out.header.authentic_data = kept.proven and (to.header.authentic_data or wants_dnssec(to))
+    match kept.why {
+        Some(w) => {
+            let note = message.EdnsOption { code: EXPLANATION, data: try Text.from_bytes([w / 256, w % 256]) }
+            var options = out.edns.map(fn(e) = e.options).otherwise([])
+            options.push(note)
+            out = with_options(out, options)
+        }
+        None => {}
+    }
     let asked = to.queries[0].name
     out.answers = try aged(kept.answers, asked, age)
     out.authority = try aged(kept.authority, asked, age)
@@ -289,7 +345,7 @@ test "the question for another server tells nothing about the asker" {
     var m = try question()
     match try read(try hex("1234 0100 0000 0000 0000 0001 00 0029 1000 00000000 000c 000a 0008 0102030405060708")) { Greeting(g) => {}, _ => fail "a cookie alone is a greeting" }
     m.edns = Option.Some(message.Edns { udp_size: 4096, extended_rcode: 0, version: 0, dnssec_ok: true, options: [message.EdnsOption { code: 8, data: "home" }] })
-    let s = try ask(m, 77, try coins())
+    let s = try ask(m, 77, try coins(), false)
     let sent = try message.parse(s.packet)
     let e = try sent.edns.or_fail("no EDNS")
     expect e.options.len == 0 and e.udp_size == 1232 and e.dnssec_ok and sent.header.id == 77 and sent.header.recursion_desired
@@ -297,7 +353,7 @@ test "the question for another server tells nothing about the asker" {
 }
 
 test "only the answer to exactly this question is believed" {
-    let s = try ask(try question(), 77, try coins())
+    let s = try ask(try question(), 77, try coins(), false)
     let good = try answered(s)
     expect (try s.answer(try message.encode(good, 512), true)).is_some()
     var m = good
@@ -322,67 +378,123 @@ test "only the answer to exactly this question is believed" {
 
 test "records that nobody asked for are left out" {
     let q = try question()
-    let s = try ask(q, 1, try coins())
+    let s = try ask(q, 1, try coins(), false)
     var m = try answered(s)
     let alias = ["other", "net"]
     m.answers = [record(["bank", "example"], 1, 60, "evil"), record(alias, 1, 50, "good"), record(["wew", "example"], 5, 70, try message.name_wire(["OTHER", "net"])), record(alias, 46, 40, "sig")]
-    let k = try keep(m, q)
+    let k = try keep(m, q, false)
     expect k.answers.len == 3 and k.answers[0].data == "good" and k.ttl == 40
     var plain = q
     plain.edns = Option.None
-    let l = try keep(m, plain)
+    let l = try keep(m, plain, false)
     expect l.answers.len == 2 and l.ttl == 50
 }
 
 test "aliases of a whole branch" {
     let q = try question()
-    var m = try answered(try ask(q, 1, try coins()))
+    var m = try answered(try ask(q, 1, try coins(), false))
     m.answers = [record(["example"], 39, 60, try message.name_wire(["net"])), record(["wew", "example"], 5, 60, try message.name_wire(["wew", "net"])), record(["wew", "net"], 1, 60, "abcd"), record(["ample"], 39, 60, "\0")]
-    expect (try keep(m, q)).answers.len == 3
+    expect (try keep(m, q, false)).answers.len == 3
 }
 
 test "how long answers are kept" {
     let q = try question()
-    var m = try answered(try ask(q, 1, try coins()))
-    expect (try keep(m, q)).ttl == 0
+    var m = try answered(try ask(q, 1, try coins(), false))
+    expect (try keep(m, q, false)).ttl == 0
     let soa = "\0\0" + (try hex("00000001 00000002 00000003 00000004 0000012c"))
     m.authority = [record(["example"], 6, 900, soa)]
-    expect (try keep(m, q)).ttl == 300
+    expect (try keep(m, q, false)).ttl == 300
     m.header.rcode = 3
-    expect (try keep(m, q)).ttl == 300
+    expect (try keep(m, q, false)).ttl == 300
     m.authority = [record(["example"], 6, 60, soa)]
-    expect (try keep(m, q)).ttl == 60
+    expect (try keep(m, q, false)).ttl == 60
     m.header.rcode = 0
     m.answers = [record(q.queries[0].name, 1, 2000000, "abcd")]
-    expect (try keep(m, q)).ttl == 86400
+    expect (try keep(m, q, false)).ttl == 86400
     // An alias that leads nowhere is an answer about something that is not there.
     m.answers = [record(q.queries[0].name, 5, 30, "\0")]
     m.authority = []
-    expect (try keep(m, q)).ttl == 0
+    expect (try keep(m, q, false)).ttl == 0
 }
 
 test "the asker gets its own letters, its own number and the time that is left" {
     let q = try question()
-    var m = try answered(try ask(q, 1, try coins()))
+    var m = try answered(try ask(q, 1, try coins(), false))
     m.header.authentic_data = true
     m.header.authoritative = true
     m.answers = [record(m.queries[0].name, 1, 60, "abcd")]
     m.authority = [record(["eXaMPlE"], 2, 60, "\0")]
-    let r = try message.parse(try respond(q, try keep(m, q), 25, false))
+    let r = try message.parse(try respond(q, try keep(m, q, false), 25, false))
     expect r.header.id == 0x1234 and r.queries == q.queries and r.answers[0].name == q.queries[0].name and r.answers[0].ttl == 35
     expect r.authority[0].name == ["example"] and not r.header.authentic_data and not r.header.authoritative and r.header.recursion_available
-    expect (try message.parse(try respond(q, try keep(m, q), 100, false))).answers[0].ttl == 0
+    expect (try message.parse(try respond(q, try keep(m, q, false), 100, false))).answers[0].ttl == 0
+}
+
+test "names in the data get the letters of the asker too, and nothing else changes" {
+    let q = try question()
+    let odd = try message.name_wire(["a", "eXaMPlE"])
+    let good = try message.name_wire(["a", "example"])
+    for t in [[5, 0], [2, 0], [15, 2], [33, 6]] {
+        let front = "\0\0\0\0\0\0".slice(0, t[1])
+        expect (try dressed_data(record([], t[0], 1, front + odd), q.queries[0].name)) == front + good
+    }
+    expect (try dressed_data(record([], 6, 1, odd + odd + "12345678901234567890"), q.queries[0].name)) == good + good + "12345678901234567890"
+    for t in [1, 16, 46, 65280] { expect (try dressed_data(record([], t, 1, odd), q.queries[0].name)) == odd }
+    // Data that is no name stays as it is.
+    for d in ["", "\0", "x", "\0\0"] { expect (try dressed_data(record([], 5, 1, d), q.queries[0].name)).len == d.len }
 }
 
 test "answers fit what the asker can take" {
     var q = try question()
-    var m = try answered(try ask(q, 1, try coins()))
+    var m = try answered(try ask(q, 1, try coins(), false))
     for i in 0..60 { m.answers.push(record(m.queries[0].name, 1, 60, "a{10 + i}b")) }
-    let k = try keep(m, q)
+    let k = try keep(m, q, false)
     let big = try respond(q, k, 0, false)
     expect big.len <= 1232 and not (try message.parse(big)).header.truncated
     q.edns = Option.None
     let small = try message.parse(try respond(q, k, 0, false))
     expect small.header.truncated and small.answers.len == 0
     expect (try message.parse(try respond(q, k, 0, true))).answers.len == 60
+}
+
+test "only our own validator can say that an answer is proven, and only to those who ask" {
+    let q = try question()
+    var m = try answered(try ask(q, 1, try coins(), true))
+    expect (try message.parse((try ask(q, 1, try coins(), true)).packet)).header.authentic_data and not (try message.parse((try ask(q, 1, try coins(), false)).packet)).header.authentic_data
+    m.answers = [record(m.queries[0].name, 1, 60, "abcd")]
+    m.header.authentic_data = true
+    let mark = fn(to: message.Message, k: Kept) -> Bool! = (try message.parse(try respond(to, k, 0, false))).header.authentic_data
+    expect (try mark(q, try keep(m, q, true))) and not (try mark(q, try keep(m, q, false)))
+    var plain = q
+    plain.edns = Option.None
+    expect not (try mark(plain, try keep(m, plain, true)))
+    plain.header.authentic_data = true
+    expect try mark(plain, try keep(m, plain, true))
+    // Without the check, or with something in it that does not belong there, it is not proven.
+    var free = q
+    free.header.checking_disabled = true
+    expect not (try mark(free, try keep(m, free, true)))
+    m.answers.push(record(["bank", "example"], 1, 60, "evil"))
+    expect not (try mark(q, try keep(m, q, true)))
+    m.answers = [record(m.queries[0].name, 1, 60, "abcd")]
+    m.header.authentic_data = false
+    expect not (try mark(q, try keep(m, q, true)))
+}
+
+test "what is wrong with a proof is passed on" {
+    let q = try question()
+    var m = try answered(try ask(q, 1, try coins(), true))
+    let note = fn(code: Int) -> message.Edns! = message.Edns { udp_size: 1232, extended_rcode: 0, version: 0, dnssec_ok: true, options: [message.EdnsOption { code: 15, data: (try Text.from_bytes([0, code])) + "words" }] }
+    m.edns = Option.Some(try note(7))
+    expect not refused_because(m).is_some()
+    m.header.rcode = 2
+    expect refused_because(m).otherwise(0) == 7
+    m.edns = Option.Some(try note(22))
+    expect not refused_because(m).is_some()
+    let r = try message.parse(try respond(q, unproven(7), 0, false))
+    let e = try r.edns.or_fail("no EDNS")
+    expect r.header.rcode == 2 and e.options == [message.EdnsOption { code: 15, data: "\0" + (try Text.from_bytes([7])) }]
+    var plain = q
+    plain.edns = Option.None
+    expect not (try message.parse(try respond(plain, unproven(7), 0, false))).edns.is_some()
 }

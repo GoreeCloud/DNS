@@ -16,3 +16,6 @@ Added a development version of a forwarding resolver with a cache. See [forwardi
 
 ## Development increment: limits and cookies
 Each asker gets a share, and cookies show that an address is real. See [forwarding](docs/forwarding.md).
+
+## Development increment: DNSSEC
+Unbound checks DNSSEC behind the resolver. See [DNSSEC](docs/dnssec.md). Not released or deployed.

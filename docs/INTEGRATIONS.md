@@ -11,6 +11,7 @@ No integration works yet. The [integration plan](../MIPS%20INTEGRATION.md) lists
 | Wardveil | Threat evidence and policies | Planned |
 | GoreeShield | Privacy rules and trackers | Planned |
 | Codi | Language and standard library | In use, pinned to one revision |
+| Unbound 1.26.3 (BSD) | Checks DNSSEC, as a program of its own | Built from source with a pinned checksum. Tested in CI, not deployed |
 | dnspython (ISC) | Comparison in tests only | In use in CI, pinned with a checksum |
 
 DNS has to keep answering when any of them is down. No secrets belong in this repository.

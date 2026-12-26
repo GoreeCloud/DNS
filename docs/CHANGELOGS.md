@@ -2,6 +2,12 @@
 
 Nothing has been released. The [product changelog](../CHANGELOG.md) covers the plan, this page covers the code.
 
+## 2026-12-26: DNSSEC
+
+- Added [DNSSEC](dnssec.md) with Unbound 1.26.3 behind the resolver, built from a pinned file, with settings and a test with made-up zones.
+- Security: there is no way around the check. A validator has to be on the same computer, and can't be mixed with servers that don't check.
+- Fixed: the random capital letters of a question could show up in the target of an alias.
+
 ## 2026-12-26: limits and cookies
 
 - Added a share for each asker: questions in a second, waiting questions and connections.

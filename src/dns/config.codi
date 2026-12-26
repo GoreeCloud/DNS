@@ -4,7 +4,8 @@
 use address
 use std.json
 
-pub struct Upstream { pub address: Text, pub port: Int }
+// `checks`: it is our own validator on this computer, and what it says about DNSSEC counts.
+pub struct Upstream { pub address: Text, pub port: Int, pub checks: Bool }
 pub struct Config { pub listen: List[Text], pub port: Int, pub allow: List[address.Network], pub upstreams: List[Upstream], pub cache: Int, pub rate: Int }
 
 fn only(fields: List[json.Field], known: List[Text], what: Text) -> ! {
@@ -48,15 +49,20 @@ pub fn read(source: Text) -> Config! {
     }
     var upstreams: List[Upstream] = []
     for l in try list(j, "upstreams", 8) {
-        try only(try fields(l, "an upstream"), ["address", "port"], "an upstream")
+        try only(try fields(l, "an upstream"), ["address", "port", "checks_dnssec"], "an upstream")
         let t = try written(try l.get("address").or_fail("an upstream needs an `address`"), "address")
         let a = address.parse(t) catch why { fail "`upstreams`: {json.quoted(t)} is not an address. A name would have to be looked up first" }
-        let u = Upstream { address: t, port: try number(l, "port", 1, 65535, 53) }
+        let checks = match l.get("checks_dnssec") { Some(v) => match v { Bool(b) => b, _ => fail "`checks_dnssec` has to be true or false" }, None => false }
+        let u = Upstream { address: t, port: try number(l, "port", 1, 65535, 53), checks: checks }
         let everywhere = listen.contains("0.0.0.0") or listen.contains("::")
         let home = (try address.network("127.0.0.0/8")).has(a) or (try address.network("::1")).has(a)
         for own in listen { if u.port == port and ((try address.network(own)).has(a) or (everywhere and home)) { fail "`upstreams`: {json.quoted(t)} is this resolver itself" } }
+        // On the way from another computer, anybody could change what the validator said.
+        if checks and not home { fail "`upstreams`: {json.quoted(t)} is not on this computer, so what it says about DNSSEC could be changed on the way" }
         upstreams.push(u)
     }
+    // Otherwise, an answer that the validator refuses would simply come from the other one.
+    if upstreams.any(fn(u) = u.checks) and not upstreams.all(fn(u) = u.checks) { fail "`upstreams`: either all servers check DNSSEC or none. With both, a wrong answer would get around the check" }
     return Config { listen: listen, port: port, allow: allow, upstreams: upstreams, cache: try number(j, "cache", 0, 1000000, 8192), rate: try number(j, "rate", 10, 100000, 200) }
 }
 
@@ -70,7 +76,7 @@ fn other(from: Text, to: Text) -> Text = why(GOOD.split(from).join(to))
 test "a good file" {
     let c = try read(GOOD)
     expect c.listen == ["127.0.0.1", "::1"] and c.port == 5300 and c.allow.len == 1 and c.cache == 8192 and c.rate == 200
-    expect c.upstreams == [Upstream { address: "192.0.2.1", port: 53 }, Upstream { address: "2001:db8::1", port: 5353 }]
+    expect c.upstreams == [Upstream { address: "192.0.2.1", port: 53, checks: false }, Upstream { address: "2001:db8::1", port: 5353, checks: false }]
 }
 test "what is unclear or dangerous is refused" {
     expect other("127.0.0.0/8", "0.0.0.0/0").contains("open to strangers") and other("127.0.0.0/8", "::/0").contains("open to strangers")
@@ -81,4 +87,12 @@ test "what is unclear or dangerous is refused" {
     expect other("\"192.0.2.1\"", "\"127.0.0.1\", \"port\": 5300").contains("this resolver itself")
     expect other("\"127.0.0.1\"", "\"0.0.0.0\"") == "accepted"
     expect why("[]").contains("has to be an object") and why("") != "accepted" and why("\{}") == "`listen` is missing"
+}
+test "a validator is on this computer, and has no way around it" {
+    let one = fn(upstreams: Text) = why(GOOD.split("[\{\"address\": \"192.0.2.1\"}, \{\"address\": \"2001:db8::1\", \"port\": 5353}]").join(upstreams))
+    let mine = "\{\"address\": \"127.0.0.1\", \"port\": 5335, \"checks_dnssec\": true}"
+    expect one("[{mine}]") == "accepted" and one("[{mine}, {mine.split("127.0.0.1").join("::1")}]") == "accepted"
+    expect one("[{mine}, \{\"address\": \"192.0.2.1\"}]").contains("get around the check")
+    expect one("[{mine.split("127.0.0.1").join("192.168.1.1")}]").contains("not on this computer")
+    expect one("[{mine.split("true").join("1")}]") == "`checks_dnssec` has to be true or false"
 }
