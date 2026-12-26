@@ -3,3 +3,6 @@ No executable DNS functionality, native application, release, MIPS qualification
 
 ## Development increment: strict classic question decoder
 A pure Codi decoder and eight test groups are available in the development branch; see [qualification notes](docs/codi-foundation.md). No executable DNS service is claimed.
+
+## Stacked development: synthetic TCP exchange
+Native Codi response encoding, binary-safe name matching and bounded TCP framing tested with ephemeral loopback sockets; see [qualification notes](docs/codi-foundation.md). The fixture is not a deployable DNS service.

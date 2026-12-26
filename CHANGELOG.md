@@ -4,3 +4,6 @@ Established first-party product plan, architecture, scope, privacy, security, co
 
 ## Development increment
 Added a bounded classic DNS question decoder in Codi and tests. Network service and general protocol conformance remain unimplemented.
+
+## Stacked development increment
+Added a bounded synthetic DNS answer/refusal encoder and real loopback TCP fixture, with eight additional tests. No production DNS service or general wire parser.

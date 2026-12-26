@@ -9,3 +9,9 @@ Run `codi test src/dns/question.codi` with that compiler. Eight groups cover nor
 Codi's networking documentation at the pinned revision explicitly lacks UDP. Track [Codi issue 43](https://github.com/GoreeCloud/codi/issues/43) for bounded datagram primitives. TCP and TLS are available in the library but have not yet been qualified for DNS in this product. No cryptography is implemented here. Interim Go code is permissible only for qualified gaps and remains subject to migration and disclosure review.
 
 [DNS-001](https://github.com/GoreeCloud/DNS/issues/1) remains open. No live DNS changes.
+
+## Native TCP fixture (stacked development increment)
+
+The Codi fixture answers only IN A queries for the synthetic name fixture.example, returning TEST-NET-1 192.0.2.1 with TTL zero. Unknown names and other types receive REFUSED, not fabricated NXDOMAIN. It preserves transaction ID, question bytes, RD and CD, folds only ASCII case while preserving label boundaries, and never sets AD, AA or RA. The response uses a compression pointer to the already verified question name, not an arbitrary pointer. Binary framing uses an explicit two-byte length and a strict 17–512-byte fixture range.
+
+Tests establish a real temporary IPv4 loopback TCP listener on an OS-assigned port, with a three-second task budget, no external dependency, and automatic socket cleanup. They deliberately split the request write, exercise a half-close, and check exact rejection errors for oversized, undersized, malformed and truncated messages. Eight new test groups plus the eight original decoder groups pass locally. This is a single-exchange test harness, not a deployable DNS daemon or general TCP DNS implementation; full query/response parsing, EDNS, persistent sessions, IPv6, UDP, DNSSEC, encrypted transport, policy integration and independent conformance remain open.
