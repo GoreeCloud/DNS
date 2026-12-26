@@ -19,12 +19,14 @@ jobs:
       - run: rustup toolchain install 1.99.1 --profile minimal
       - run: cargo +1.99.1 build --release --locked --manifest-path .codi-compiler/Cargo.toml
       - run: .codi-compiler/target/release/codi test src/dns/question.codi
-      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi src/dns/message.codi src/dns/compare.codi src/dns/address.codi src/dns/forward.codi src/dns/cache.codi src/dns/config.codi src/dns/server.codi --check
+      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi src/dns/message.codi src/dns/compare.codi src/dns/address.codi src/dns/forward.codi src/dns/cache.codi src/dns/config.codi src/dns/limits.codi src/dns/cookies.codi src/dns/server.codi --check
       - run: .codi-compiler/target/release/codi test src/dns/message.codi
       - run: .codi-compiler/target/release/codi test src/dns/address.codi
       - run: .codi-compiler/target/release/codi test src/dns/forward.codi
       - run: .codi-compiler/target/release/codi test src/dns/cache.codi
       - run: .codi-compiler/target/release/codi test src/dns/config.codi
+      - run: .codi-compiler/target/release/codi test src/dns/limits.codi
+      - run: .codi-compiler/target/release/codi test src/dns/cookies.codi
       - run: .codi-compiler/target/release/codi test src/dns/fixture.codi
       - run: .codi-compiler/target/release/codi build src/dns/compare.codi -o compare
       - run: python3 -m venv venv && venv/bin/pip install --no-deps --require-hashes -r tests/conformance/requirements.txt

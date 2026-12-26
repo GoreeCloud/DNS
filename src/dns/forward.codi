@@ -6,36 +6,46 @@ use message
 // The largest packet that is sent or asked for over UDP. It fits through nearly every network in one piece.
 pub const UDP_SIZE = 1232
 
-const FORMAT_ERROR = 1
+pub const FORMAT_ERROR = 1
 pub const SERVER_FAILURE = 2
 const NAME_ERROR = 3
 const NOT_IMPLEMENTED = 4
 pub const REFUSED = 5
 
-pub enum Asked { Drop, Say(Text), Question(message.Message) }
+// `Greeting`: no question at all, only a cookie (RFC 7873 section 5.4).
+pub enum Asked { Drop, Say(Text), Question(message.Message), Greeting(message.Message) }
 
 // Looks at what came in. An answer is never answered, or two servers could keep each other busy without end.
 pub fn read(packet: Text) -> Asked! {
     if packet.len < 12 or packet.byte(2) >= 128 { return Asked.Drop }
     let m = message.parse(packet) catch why { return Asked.Say(try bare(packet, FORMAT_ERROR)) }
     if m.header.opcode != 0 { return Asked.Say(try bare(packet, NOT_IMPLEMENTED)) }
+    let bare_cookie = m.queries.len == 0 and m.edns.map(fn(e) = e.version == 0 and e.options.any(fn(o) = o.code == 10)).otherwise(false)
+    if bare_cookie and m.answers.len + m.authority.len == 0 { return Asked.Greeting(m) }
     if m.queries.len != 1 or m.answers.len > 0 or m.authority.len > 0 { return Asked.Say(try bare(packet, FORMAT_ERROR)) }
     match m.edns {
         Some(e) => {
             // An unknown version of EDNS gets the number 16, of which the upper part is in the EDNS record.
-            if e.version != 0 { return Asked.Say(try message.encode(reply(m, 0, 1), 512)) }
+            if e.version != 0 { return Asked.Say(try message.encode(reply(with_options(m, []), 0, 1), 512)) }
         }
         None => {}
     }
     let q = m.queries[0]
     // Other classes, transfers of whole zones, and types that are no records. A signature can't be checked here.
     let strange = q.qclass != 1 or q.qtype == 0 or q.qtype == 41 or (q.qtype >= 249 and q.qtype <= 254)
-    if strange or m.additional.any(fn(r) = r.rtype == 250) { return Asked.Say(try message.encode(reply(m, REFUSED, 0), 512)) }
+    if strange or m.additional.any(fn(r) = r.rtype == 250) { return Asked.Say(try message.encode(reply(with_options(m, []), REFUSED, 0), 512)) }
     return Asked.Question(m)
 }
 
 // An answer to something that can't be read any further: the number, the kind of question, and what is wrong.
 fn bare(packet: Text, rcode: Int) -> Text! = packet.slice(0, 2) + (try Text.from_bytes([128 | packet.byte(2) & 0x79, 128 | rcode, 0, 0, 0, 0, 0, 0, 0, 0]))
+
+// The same question, but with these options in EDNS. They are what goes into its answer.
+pub fn with_options(m: message.Message, options: List[message.EdnsOption]) -> message.Message {
+    var new = m
+    new.edns = m.edns.map(fn(e) = message.Edns { udp_size: e.udp_size, extended_rcode: e.extended_rcode, version: e.version, dnssec_ok: e.dnssec_ok, options: options })
+    return new
+}
 
 fn reply(to: message.Message, rcode: Int, extended: Int) -> message.Message {
     let h = to.header
@@ -46,7 +56,7 @@ fn reply(to: message.Message, rcode: Int, extended: Int) -> message.Message {
             recursion_available: true, authentic_data: false, checking_disabled: h.checking_disabled, rcode: rcode
         },
         queries: to.queries, answers: [], authority: [], additional: [],
-        edns: to.edns.map(fn(e) = message.Edns { udp_size: UDP_SIZE, extended_rcode: extended, version: 0, dnssec_ok: e.dnssec_ok, options: [] })
+        edns: to.edns.map(fn(e) = message.Edns { udp_size: UDP_SIZE, extended_rcode: extended, version: 0, dnssec_ok: e.dnssec_ok, options: e.options })
     }
 }
 
@@ -58,6 +68,14 @@ fn room(to: message.Message, tcp: Bool) -> Int {
 }
 
 pub fn failure(to: message.Message, rcode: Int) -> Text! = message.encode(reply(to, rcode, 0), 512)
+// "Your cookie is missing or wrong" is the number 23. The answer holds the right one, so an honest asker simply asks again.
+pub fn bad_cookie(to: message.Message) -> Text! = message.encode(reply(to, 7, 1), 512)
+// Nothing but the wish to be asked over TCP, where nobody can make up an address.
+pub fn come_over_tcp(to: message.Message) -> Text! {
+    var m = reply(to, 0, 0)
+    m.header.truncated = true
+    return message.encode(m, 512)
+}
 
 pub fn wants_dnssec(m: message.Message) -> Bool = m.edns.map(fn(e) = e.dnssec_ok).otherwise(false)
 
@@ -244,6 +262,7 @@ fn said(packet: Text) -> Text! {
     match try read(packet) {
         Drop => return "nothing"
         Question(m) => return "question"
+        Greeting(m) => return "greeting"
         Say(t) => {
             let m = try message.parse(t)
             expect m.header.response and not m.header.authoritative and t.slice(0, 2) == packet.slice(0, 2) and t.len <= packet.len + 11
@@ -268,6 +287,7 @@ test "which questions are taken" {
 
 test "the question for another server tells nothing about the asker" {
     var m = try question()
+    match try read(try hex("1234 0100 0000 0000 0000 0001 00 0029 1000 00000000 000c 000a 0008 0102030405060708")) { Greeting(g) => {}, _ => fail "a cookie alone is a greeting" }
     m.edns = Option.Some(message.Edns { udp_size: 4096, extended_rcode: 0, version: 0, dnssec_ok: true, options: [message.EdnsOption { code: 8, data: "home" }] })
     let s = try ask(m, 77, try coins())
     let sent = try message.parse(s.packet)

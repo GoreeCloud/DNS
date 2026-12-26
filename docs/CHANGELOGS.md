@@ -2,6 +2,11 @@
 
 Nothing has been released. The [product changelog](../CHANGELOG.md) covers the plan, this page covers the code.
 
+## 2026-12-26: limits and cookies
+
+- Added a share for each asker: questions in a second, waiting questions and connections.
+- Added DNS cookies for askers, so that a made-up sender can't take the share of a real device.
+
 ## 2026-12-26: forwarding
 
 - Added a first [forwarding resolver](forwarding.md) over UDP and TCP, with a cache in memory. It is a development version.

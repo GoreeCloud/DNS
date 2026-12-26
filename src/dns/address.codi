@@ -95,6 +95,9 @@ fn same(a: List[Int], b: List[Int], bits: Int) -> Bool {
     return bits % 8 == 0 or a[whole] >> (8 - bits % 8) == b[whole] >> (8 - bits % 8)
 }
 pub fn Network.inside(n: Network, other: Network) -> Bool = n.bits >= other.bits and same(n.bytes, other.bytes, other.bits)
+// The address in one fixed form, and who that is. Whoever has one IPv6 address usually has the whole /64, so that counts as one.
+pub fn Address.key(a: Address) -> Text! = Text.from_bytes(a.bytes)
+pub fn Address.asker(a: Address) -> Text! = if same(a.bytes, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 0], 96) { try a.key() } else { (try a.key()).slice(0, 8) }
 pub fn any_has(networks: List[Network], a: Address) -> Bool = networks.any(fn(n) = n.has(a))
 
 const HOME = "127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1 fc00::/7 fe80::/10"
@@ -131,4 +134,9 @@ test "what is not an address or a network is refused" {
 test "only modest networks" {
     for t in ["127.0.0.1", "10.0.0.0/8", "192.168.1.0/24", "100.64.0.0/10", "fd00::/8", "fe80::/64", "203.0.113.0/24", "9.9.9.9", "2001:db8:1::/48"] { expect try (try network(t)).is_modest() }
     for t in ["0.0.0.0/0", "::/0", "8.0.0.0/7", "10.0.0.0/7", "203.0.112.0/23", "2001:db8::/47", "2000::/3", "::/96", "::ffff:0:0/96", "ff00::/8"] { expect not (try (try network(t)).is_modest()) }
+}
+
+test "who counts as one" {
+    expect (try (try parse("10.0.0.1")).asker()) == (try (try parse("::ffff:10.0.0.1")).asker()) and (try (try parse("10.0.0.1")).asker()) != (try (try parse("10.0.0.2")).asker())
+    expect (try (try parse("2001:db8::1")).asker()) == (try (try parse("2001:db8::ffff:1")).asker()) and (try (try parse("2001:db8::1")).asker()) != (try (try parse("2001:db8:0:1::1")).asker())
 }

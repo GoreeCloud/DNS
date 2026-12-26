@@ -20,6 +20,7 @@ The addresses of the servers in the example belong to nobody. Put in your own.
 | `allow` | Networks that may ask. Required. Networks at home, or public ones of at most /24 or /48 |
 | `upstreams` | 1 to 8 servers, as addresses, in the order in which they are asked |
 | `cache` | How many answers are remembered, 0 to 1000000. 8192 if it is left out |
+| `rate` | How many questions one asker may send in a second, 10 to 100000. 200 if it is left out |
 
 A setting that is unknown, missing or doubled is an error. If one of the places to listen is taken, nothing starts.
 
@@ -34,7 +35,13 @@ A setting that is unknown, missing or doubled is an error. If one of the places 
 - **Many who ask the same at once** are one question to a server.
 - **A server that does not answer** is asked last for ten seconds. An asker waits for about five seconds at most.
 - **Memory:** an answer stays as long as the shortest time in it, at most a day. That something is not there stays as long as the zone says, at most an hour. That every server failed stays for two seconds.
+- **One asker can't use up the resolver.** It gets `rate` questions a second, three eighths of the places for questions that wait for another server, and a quarter of the connections. An IPv6 network of the size /64 counts as one asker. Over UDP, a few short answers a second then ask it to come over TCP, and the rest is dropped.
+- **Cookies** (RFC 7873) show that an address is not made up. Askers with a good cookie, or on TCP, are counted apart from the others at the same address. So a stranger who pretends to be a device in your network can't take its share. `dig` and many resolvers use cookies by themselves.
 - **It writes down no names and no askers**, neither in files nor in what it prints.
+
+### How the cookies are made
+
+The part of the server is 4 bytes with the time, and 28 bytes from `std.sealing` in Codi: nothing at all, sealed "about" the asker's part, the time and the address. So the AES-256-GCM of the system's OpenSSL vouches for them, and there is no cryptography of our own. A cookie is good for an hour and is renewed after half an hour. The key is new at every start and every day, and the one before stays good until a cookie made with it is too old. RFC 9018 describes another form, made with SipHash, for several servers behind one address. It is not used here, so two resolvers do not accept each other's cookies. An asker then simply gets a new one.
 
 ## How it is tested
 
@@ -42,8 +49,8 @@ A setting that is unknown, missing or doubled is an error. If one of the places 
 
 ### Speed
 
-Measured once on December 26, 2026, on a four-core laptop that was very busy with other work, so this is not a comparison with other products: 6,993 remembered answers a second, half of them within 0.2 ms when asked one after another, and less than 5 MB of memory. The goal in the plan is 10,000 a second.
+Measured once on December 26, 2026, before limits and cookies were added, on a four-core laptop that was very busy with other work, so this is not a comparison with other products: 6,993 remembered answers a second, half of them within 0.2 ms when asked one after another, and less than 5 MB of memory. The goal in the plan is 10,000 a second.
 
 ## Not there yet
 
-DNSSEC validation, encryption to askers and servers, DNS cookies, a limit on questions per asker, filters, own zones, and asking the root servers without a forwarder. Dynamic updates, zone transfers and signed questions are refused.
+DNSSEC validation, encryption to askers and servers, cookies towards other servers, filters, own zones, and asking the root servers without a forwarder. Dynamic updates, zone transfers and signed questions are refused.

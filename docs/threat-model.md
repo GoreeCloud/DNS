@@ -35,10 +35,11 @@ First edition, 2026-12-26, for the planned service and the code that exists. It 
 | Small packets that cause much work, such as pointer chains (CVE-2026-114605 in another library) | One work limit for each message | Built for messages |
 | Names that mean one thing here and another elsewhere | Binary labels, strict pointers, comparison with an independent implementation | Built for messages |
 | Half an answer used as a whole one | Too long answers keep no records and are marked as cut off | Built for messages |
+| A stranger who uses the address of a device in the network | Cookies and TCP show that an address is real, and such questions are counted apart | Built. A device without cookies loses its UDP share and has to use TCP |
 | Forged answers and cache poisoning | Random ports and IDs, matching of question and address, 0x20, one question at a time for the same name, only records that belong to the question, TCP after many wrong answers. DNSSEC as well | Built for forwarding, except DNSSEC |
 | Attacks on DNSSEC itself: downgrade, KeyTrap, NSEC3 rounds | A proven validating engine, limits on keys, signatures and rounds, no trust in the AD bit of others, never AD on a changed answer | DNS-002 |
-| Use as an amplifier or open resolver | Only listed networks, large public ones refused at the start, short refusals, packets of at most 1232 bytes. Limits for each asker and cookies as well | Built, except limits for each asker and cookies |
-| Too many connections or slow clients | Limits on time, connections and memory | Built. One listed device can still use up all places |
+| Use as an amplifier or open resolver | Only listed networks, large public ones refused at the start, short refusals, packets of at most 1232 bytes, limits for each asker, cookies | Built |
+| Too many connections or slow clients | Limits on time, connections and memory, and a share for each asker | Built. Several listed devices together can still use up all places |
 | Rebinding of public names to private addresses | Private addresses in public answers blocked, with exceptions for own zones | DNS-003 |
 | Aliases that hide blocked names | Rules apply to every name in the chain | DNS-003 |
 | Lists that attack the fetcher or block everything | Fixed fetch rules without private addresses, size limits, a check before use, the last good policy kept | DNS-003 |

@@ -9,7 +9,7 @@ as well if it is there.
 """
 import argparse, collections, json, random, shutil, signal, socket, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
-import dns.edns, dns.flags, dns.message, dns.name, dns.query, dns.rcode, dns.rdatatype, dns.rrset
+import dns.edns, dns.exception, dns.flags, dns.message, dns.name, dns.query, dns.rcode, dns.rdatatype, dns.rrset
 
 done = bad = 0
 def ok(good, what, more=""):
@@ -90,9 +90,9 @@ class Server:
 
 
 class Resolver:
-    def __init__(self, program, folder, servers, allow=("127.0.0.1", "127.0.1.0/24", "::1"), listen=("127.0.0.1",), cache=8192):
+    def __init__(self, program, folder, servers, allow=("127.0.0.1", "127.0.1.0/24", "::1"), listen=("127.0.0.1",), cache=8192, rate=100000):
         s = socket.socket(); s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]; s.close()
-        f = Path(folder) / f"{self.port}.json"; f.write_text(json.dumps({"listen": listen, "port": self.port, "allow": allow, "upstreams": [{"address": "127.0.0.1", "port": getattr(x, "port", x)} for x in servers], "cache": cache}))
+        f = Path(folder) / f"{self.port}.json"; f.write_text(json.dumps({"listen": listen, "port": self.port, "allow": allow, "upstreams": [{"address": "127.0.0.1", "port": getattr(x, "port", x)} for x in servers], "cache": cache, "rate": rate}))
         self.p = subprocess.Popen([program, "serve", str(f)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace"); self.err = []
         first = self.p.stdout.readline(); ok(first.startswith("ready"), "it starts", first)
         threading.Thread(target=lambda: self.err.extend(self.p.stderr), daemon=True).start()
@@ -106,6 +106,45 @@ class Resolver:
 def quiet(f):
     try: return f()
     except (dns.exception.DNSException, OSError, EOFError) as e: return e
+
+
+def limits(program, t, one):
+    """Cookies, and what one asker may take."""
+    r = Resolver(program, t, [one], rate=20, listen=("127.0.0.1",)); mine = b"8 bytes!"
+    def cookie(data, name="cookie.test.", **more): return r.ask(name, options=[dns.edns.GenericOption(10, data)], payload=1232, use_edns=0, **more)
+    got = lambda m: next((o.to_wire() for o in m.options if int(o.otype) == 10), None)
+    m = cookie(mine); c = got(m); ok(m.rcode() == 0 and c and len(c) == 40 and c[:8] == mine and len(m.options) == 1, "a cookie is answered with one of 40 bytes", (m, c)); m = cookie(c); ok(m.rcode() == 0 and got(m) == c, "and stays good", m)
+    m = cookie(mine + b"x" * 32); ok(m.rcode() == 0 and got(m)[:8] == mine and got(m)[8:] != b"x" * 32, "a wrong one gets a right one", m); m = cookie(c, source="127.0.1.1"); ok(got(m) != c and got(m)[:8] == mine, "one of somebody else is no good", m)
+    for n in (1, 7, 9, 15, 41): m = cookie(b"x" * n); ok(m.rcode() == 1 and not m.options, f"{n} bytes are no cookie", m)
+    def alone(data):
+        q = dns.message.Message(); q.use_edns(0, options=[dns.edns.GenericOption(10, data)]); return dns.query.udp(q, "127.0.0.1", timeout=5, port=r.port)
+    m = alone(mine); ok(m.rcode() == 0 and len(got(m)) == 40 and not m.question, "a cookie without a question", m); m = alone(got(m)); ok(m.rcode() == 0, "and with the right one", m); m = alone(mine + b"x" * 32); ok(m.rcode() == 23 and len(got(m)) == 40, "and with a wrong one", m)
+    if shutil.which("dig"): x = subprocess.run(["dig", "@127.0.0.1", "-p", str(r.port), "+tries=1", "+cookie=" + c.hex(), "dig.test.", "A"], capture_output=True, text=True).stdout; ok("(good)" in x and "192.0.2.1" in x, "dig finds the cookie good", x)
+    r.ask("known.test.", source="127.0.1.9")
+    # Two hundred at once from one asker, for a name that is in memory.
+    def burst(source, n, options=()):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((source, 0)); s.settimeout(.7); w = dns.message.make_query("known.test.", "A", use_edns=0, options=list(options)).to_wire(); [s.sendto(w, ("127.0.0.1", r.port)) for _ in range(n)]; full = short = 0; size = 0
+            try:
+                while True:
+                    b = s.recv(4096); m = dns.message.from_wire(b); full += bool(m.answer); short += not m.answer; size = size if m.answer else max(size, len(b) - len(w))
+            except TimeoutError: return full, short, size
+    time.sleep(1.1); full, short, size = burst("127.0.1.20", 200); ok(18 <= full <= 45 and 1 <= short <= 20 and size <= 0, "one asker gets its share, a few hints and then silence", (full, short, size))
+    m = quiet(lambda: r.ask("known.test.", source="127.0.1.21", timeout=2)); ok(isinstance(m, dns.message.Message) and m.answer, "others don't notice", m)
+    m = quiet(lambda: r.ask("known.test.", source="127.0.1.20", tcp=True, timeout=2)); ok(isinstance(m, dns.message.Message) and m.answer, "and the same one can come over TCP", m)
+    # Somebody uses the address of another one. Whoever has shown a cookie still gets answers.
+    good = got(cookie(mine, source="127.0.1.30")); burst("127.0.1.30", 200); m = quiet(lambda: cookie(good, name="known.test.", source="127.0.1.30", timeout=2)); ok(isinstance(m, dns.message.Message) and m.answer, "a made-up sender can't take the share of the real one", m)
+    full, short, size = burst("127.0.1.31", 200, [dns.edns.GenericOption(10, mine)]); ok(18 <= full <= 45 and 1 <= short <= 20 and size <= 32, "with a cookie the hint is the right cookie", (full, short, size)); r.end()
+    # One asker with hundreds of names that nobody answers, and one with many connections.
+    r = Resolver(program, t, [one]); s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.1.40", 0)); [s.sendto(dns.message.make_query(f"dead{i}.test.", "A").to_wire(), ("127.0.0.1", r.port)) for i in range(400)]; time.sleep(.3)
+    start = time.monotonic(); m = [quiet(lambda: r.ask(f"free{i}.test.", source="127.0.1.41", timeout=4)) for i in range(5)]; took = time.monotonic() - start; ok(all(isinstance(x, dns.message.Message) and x.answer for x in m) and took < 4, "one asker with four hundred dead names does not hold up the others", (took, m[0])); s.close()
+    lines = [socket.create_connection(("127.0.0.1", r.port), source_address=("127.0.1.50", 0), timeout=5) for _ in range(30)]; time.sleep(.5); m = quiet(lambda: r.ask("free9.test.", source="127.0.1.51", tcp=True, timeout=4)); ok(isinstance(m, dns.message.Message) and m.answer, "nor does one with thirty connections", m)
+    def closed(x):
+        x.settimeout(.05)
+        try: return x.recv(1) == b""
+        except TimeoutError: return False
+        except OSError: return True
+    n = sum(map(closed, lines)); ok(n == 22, "it keeps eight of them", n); [x.close() for x in lines]; code, out = r.end(); ok(code == 0, "and it ends well", (code, out, "".join(r.err)[-300:]))
 
 
 def main():
@@ -126,7 +165,7 @@ def main():
         r.ask("fleeting.test."); r.ask("fleeting.test."); ok(one.times("fleeting.test.") == 2, "no time to live, no memory")
         r.ask("short.test."); time.sleep(1.1); r.ask("short.test."); ok(one.times("short.test.") == 2, "asked again when the time is over", one.asked)
         # DNSSEC records, and options of the asker.
-        m = r.ask("sig.test.", want_dnssec=True, payload=4096, options=[dns.edns.ECSOption("192.168.1.0", 24), dns.edns.CookieOption(b"12345678", b"")]); ok(any(s.rdtype == 46 for s in m.answer) and m.ednsflags & dns.flags.DO and not m.options and m.payload == 1232, "records of DNSSEC for those who want them", m)
+        m = r.ask("sig.test.", want_dnssec=True, payload=4096, options=[dns.edns.ECSOption("192.168.1.0", 24), dns.edns.CookieOption(b"12345678", b"")]); ok(any(s.rdtype == 46 for s in m.answer) and m.ednsflags & dns.flags.DO and [int(o.otype) for o in m.options] == [10] and m.payload == 1232, "records of DNSSEC for those who want them", m)
         m = r.ask("sig.test.", use_edns=0); ok(all(s.rdtype != 46 for s in m.answer) and m.edns == 0, "and not for others", m)
         # Long answers.
         for n in ("big.test.", "cut.test."):
@@ -176,7 +215,7 @@ def main():
         wrong = []
         def caller(k):
             for i in range(a.rounds):
-                n = f"c{k}-{i % 7}.test."; kind = R.choice(("A", "AAAA", "TXT")); m = quiet(lambda: r.ask(n, kind, tcp=i % 10 == 0)); want = {"A": ["192.0.2.1"], "AAAA": ["2001:db8::1"], "TXT": None}[kind]
+                n = f"c{k}-{i % 7}.test."; kind = R.choice(("A", "AAAA", "TXT")); m = quiet(lambda: r.ask(n, kind, tcp=i % 10 == 0, source=f"127.0.1.{100 + k}")); want = {"A": ["192.0.2.1"], "AAAA": ["2001:db8::1"], "TXT": None}[kind]
                 if not isinstance(m, dns.message.Message) or (records(m) != want if want else records(m) not in (['"one"'], ['"two"'])): wrong.append((n, kind, m))
         crowd = [threading.Thread(target=caller, args=(k,)) for k in range(20)]; start = time.monotonic(); [x.start() for x in crowd]; [x.join() for x in crowd]; took = time.monotonic() - start
         ok(not wrong, f"{len(wrong)} of {20 * a.rounds} questions went wrong", wrong[:2])
@@ -192,6 +231,7 @@ def main():
         r = Resolver(a.program, t, [one], cache=0); r.ask("bare.test."); r.ask("bare.test."); ok(one.times("bare.test.") == 2, "without a cache it asks every time"); r.end()
         if socket.has_ipv6 and not isinstance(quiet(lambda: socket.create_server(("::1", 0), family=socket.AF_INET6).close()), Exception):
             r = Resolver(a.program, t, [one], listen=("127.0.0.1", "::1"), cache=64); m = [r.ask(f"both{i}.test.", where=w, tcp=x) for i in range(100) for w, x in (("127.0.0.1", False), ("::1", i % 2 == 0))]; ok(all(records(x) == ["192.0.2.1"] for x in m), "on two addresses at once, with a small memory"); r.end()
+        limits(a.program, t, one)
         # A port that is taken is an error at the start, not half a resolver.
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0)); s.listen(); f = Path(t) / "taken.json"; f.write_text(json.dumps({"listen": ["127.0.0.1"], "port": s.getsockname()[1], "allow": ["127.0.0.1"], "upstreams": [{"address": "192.0.2.1"}]})); x = subprocess.run([a.program, "serve", str(f)], capture_output=True, text=True, timeout=20); ok(x.returncode == 1 and "can't listen" in x.stderr and "ready" not in x.stdout, "a port that is taken is an error", x)
