@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: Apache-2.0
+// Bounded, strict classic query subset. Not a complete DNS message parser.
+pub struct Question { pub id: Int, pub recursion_desired: Bool, pub labels: List[Text], pub qtype: Int, pub qclass: Int }
+
+fn u16(packet: Text, at: Int) -> Int = packet.byte(at) * 256 + packet.byte(at + 1)
+
+pub fn parse_question(packet: Text) -> Question! {
+    if packet.len < 17 or packet.len > 512 { fail "unsupported classic query size" }
+    let flags = u16(packet, 2)
+    // Only standard queries, RD, AD and CD flags permitted.
+    if (flags & 0xfecf) != 0 { fail "unsupported query flags" }
+    if u16(packet, 4) != 1 or u16(packet, 6) != 0 or u16(packet, 8) != 0 or u16(packet, 10) != 0 { fail "unsupported section counts" }
+    var at = 12
+    var labels: List[Text] = []
+    while true {
+        if at >= packet.len { fail "unterminated question name" }
+        let size = packet.byte(at)
+        at += 1
+        if at - 12 > 255 { fail "name exceeds wire limit" }
+        if size == 0 { break }
+        if size > 63 { fail "compression or reserved label unsupported" }
+        if at + size > packet.len or at + size - 12 >= 255 { fail "truncated or oversized label" }
+        // Preserve label bytes and boundaries; do not confuse embedded dots with separators.
+        labels.push(packet.slice(at, at + size))
+        at += size
+    }
+    if packet.len != at + 4 { fail "missing question fields or unexpected trailing bytes" }
+    let typ = u16(packet, at)
+    let cls = u16(packet, at + 2)
+    if typ == 0 or cls != 1 { fail "unsupported question type or class" }
+    return Question { id: u16(packet, 0), recursion_desired: (flags & 0x0100) != 0, labels: labels, qtype: typ, qclass: cls }
+}
+
+fn query() -> Text! = Text.from_bytes([18,52,1,0,0,1,0,0,0,0,0,0,3,119,119,119,7,101,120,97,109,112,108,101,0,0,1,0,1])
+fn rejected(p: Text) -> Bool {
+    let q = parse_question(p) catch why { return true }
+    return false
+}
+
+test "classic query preserves name boundaries and header" {
+    let q = try parse_question(try query())
+    expect q.id == 4660 and q.recursion_desired
+    expect q.labels == ["www", "example"] and q.qtype == 1 and q.qclass == 1
+}
+
+test "root and binary label are not flattened" {
+    let root = try parse_question(try Text.from_bytes([0,0,0,0,0,1,0,0,0,0,0,0,0,0,28,0,1]))
+    expect root.labels.len == 0 and root.qtype == 28 and not root.recursion_desired
+    let q = try parse_question(try Text.from_bytes([0,0,0,0,0,1,0,0,0,0,0,0,3,46,255,0,0,0,1,0,1]))
+    expect q.labels.len == 1 and q.labels[0].len == 3 and q.labels[0].byte(1) == 255
+}
+
+test "every truncated prefix is rejected" {
+    let p = try query()
+    for i in 0..p.len { expect rejected(p.slice(0,i)) }
+}
+
+test "response opcode and multiple questions rejected" {
+    let p = try query()
+    for f in [128,8,4,2] { expect rejected(p.slice(0,2) + (try Text.from_bytes([f,0])) + p.slice(4,p.len)) }
+    expect rejected(p.slice(0,5) + (try Text.from_bytes([2])) + p.slice(6,p.len))
+}
+
+test "compression reserved label and extra data rejected" {
+    let p = try query()
+    for v in [64,128,192,255] { expect rejected(p.slice(0,12) + (try Text.from_bytes([v])) + p.slice(13,p.len)) }
+    expect rejected(p + "x")
+    expect rejected(p.slice(0,p.len-1) + (try Text.from_bytes([3])))
+}
+
+test "oversize names and packet lengths rejected" {
+    let p = try query()
+    var big = p.slice(0,12)
+    let label = (try Text.from_bytes([63])) + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    for i in 0..4 { big += label }
+    big += try Text.from_bytes([0,0,1,0,1])
+    expect rejected(big)
+    var long = p
+    for i in 0..512 { long += "x" }
+    expect rejected(long)
+}
+
+test "name maximum exactly 255 octets" {
+    let p = try query()
+    var name = ""
+    for i in 0..3 { name += (try Text.from_bytes([63])) + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" }
+    name += (try Text.from_bytes([61])) + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let q = try parse_question(p.slice(0,12) + name + (try Text.from_bytes([0,0,1,0,1])))
+    expect q.labels.len == 4 and q.labels[3].len == 61
+}
+
+test "query flags and class checked independently" {
+    let p = try query()
+    let q = try parse_question(p.slice(0,3) + (try Text.from_bytes([48])) + p.slice(4,p.len))
+    expect q.recursion_desired
+    for low in [1,2,4,8,64,128] { expect rejected(p.slice(0,3) + (try Text.from_bytes([low])) + p.slice(4,p.len)) }
+    expect rejected(p.slice(0,p.len-4) + (try Text.from_bytes([0,0,0,1])))
+    expect rejected(p.slice(0,11) + (try Text.from_bytes([1])) + p.slice(12,p.len))
+}
