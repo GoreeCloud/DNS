@@ -4,8 +4,6 @@ None of this works yet. The [full list](../PLANNED%20FEATURES.md) is in the prod
 
 | Next | Needs | Done when |
 | --- | --- | --- |
-| UDP in Codi | [Codi issue 43](https://github.com/GoreeCloud/codi/issues/43) | Bounded sending and receiving, tested on Linux |
-| Forwarding service over UDP and TCP | UDP, message codec | Address rules, matching of answers, time limits, cut-off answers retried over TCP |
-| Cache | Forwarding | Times to live, negative answers, size limit, no mixing of views |
+| Limits for each asker, and DNS cookies | Forwarding (done) | One device can't slow down the others, and a made-up sender gets nothing |
 | DNSSEC validation | A proven engine | Signed and tampered zones give the right result |
 | Filters and encrypted DNS | Forwarding, cache | See the [roadmap](ROADMAP.md) |

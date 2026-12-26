@@ -9,4 +9,7 @@ Added a bounded classic DNS question decoder in Codi and tests. Network service 
 Added a bounded synthetic DNS answer/refusal encoder and real loopback TCP fixture, with eight additional tests. No production DNS service or general wire parser.
 
 ## Development increment: whole DNS messages
-Added a message reader and writer in Codi, a comparison with an independent implementation, and the threat model. See [changelogs](docs/CHANGELOGS.md). Still no network service.
+Added a message reader and writer in Codi, a comparison with an independent implementation, and the threat model. See [changelogs](docs/CHANGELOGS.md).
+
+## Development increment: forwarding
+Added a development version of a forwarding resolver with a cache. See [forwarding](docs/forwarding.md). Not released or deployed.

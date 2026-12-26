@@ -1,0 +1,368 @@
+// SPDX-License-Identifier: Apache-2.0
+// The rules of a forwarding resolver, on bytes only: which questions it takes, how it asks another server, which answers it
+// believes, and what the asker gets. No network, clock or random numbers here, so every rule can be tested exactly.
+use message
+
+// The largest packet that is sent or asked for over UDP. It fits through nearly every network in one piece.
+pub const UDP_SIZE = 1232
+
+const FORMAT_ERROR = 1
+pub const SERVER_FAILURE = 2
+const NAME_ERROR = 3
+const NOT_IMPLEMENTED = 4
+pub const REFUSED = 5
+
+pub enum Asked { Drop, Say(Text), Question(message.Message) }
+
+// Looks at what came in. An answer is never answered, or two servers could keep each other busy without end.
+pub fn read(packet: Text) -> Asked! {
+    if packet.len < 12 or packet.byte(2) >= 128 { return Asked.Drop }
+    let m = message.parse(packet) catch why { return Asked.Say(try bare(packet, FORMAT_ERROR)) }
+    if m.header.opcode != 0 { return Asked.Say(try bare(packet, NOT_IMPLEMENTED)) }
+    if m.queries.len != 1 or m.answers.len > 0 or m.authority.len > 0 { return Asked.Say(try bare(packet, FORMAT_ERROR)) }
+    match m.edns {
+        Some(e) => {
+            // An unknown version of EDNS gets the number 16, of which the upper part is in the EDNS record.
+            if e.version != 0 { return Asked.Say(try message.encode(reply(m, 0, 1), 512)) }
+        }
+        None => {}
+    }
+    let q = m.queries[0]
+    // Other classes, transfers of whole zones, and types that are no records. A signature can't be checked here.
+    let strange = q.qclass != 1 or q.qtype == 0 or q.qtype == 41 or (q.qtype >= 249 and q.qtype <= 254)
+    if strange or m.additional.any(fn(r) = r.rtype == 250) { return Asked.Say(try message.encode(reply(m, REFUSED, 0), 512)) }
+    return Asked.Question(m)
+}
+
+// An answer to something that can't be read any further: the number, the kind of question, and what is wrong.
+fn bare(packet: Text, rcode: Int) -> Text! = packet.slice(0, 2) + (try Text.from_bytes([128 | packet.byte(2) & 0x79, 128 | rcode, 0, 0, 0, 0, 0, 0, 0, 0]))
+
+fn reply(to: message.Message, rcode: Int, extended: Int) -> message.Message {
+    let h = to.header
+    // Nothing here is checked with DNSSEC and nothing is our own, so neither AD nor AA is ever set.
+    return message.Message {
+        header: message.Header {
+            id: h.id, response: true, opcode: 0, authoritative: false, truncated: false, recursion_desired: h.recursion_desired,
+            recursion_available: true, authentic_data: false, checking_disabled: h.checking_disabled, rcode: rcode
+        },
+        queries: to.queries, answers: [], authority: [], additional: [],
+        edns: to.edns.map(fn(e) = message.Edns { udp_size: UDP_SIZE, extended_rcode: extended, version: 0, dnssec_ok: e.dnssec_ok, options: [] })
+    }
+}
+
+// How much the asker can take.
+fn room(to: message.Message, tcp: Bool) -> Int {
+    if tcp { return 65535 }
+    let asked = to.edns.map(fn(e) = e.udp_size).otherwise(512)
+    return if asked < 512 { 512 } else { if asked > UDP_SIZE { UDP_SIZE } else { asked } }
+}
+
+pub fn failure(to: message.Message, rcode: Int) -> Text! = message.encode(reply(to, rcode, 0), 512)
+
+pub fn wants_dnssec(m: message.Message) -> Bool = m.edns.map(fn(e) = e.dnssec_ok).otherwise(false)
+
+// Only A to Z change, whatever other bytes there are (RFC 4343). Works on whole names too, because a length is at most 63.
+pub fn fold(t: Text) -> Text! {
+    var bytes: List[Int] = []
+    for i in 0..t.len {
+        let b = t.byte(i)
+        bytes.push(if b >= 65 and b <= 90 { b + 32 } else { b })
+    }
+    return Text.from_bytes(bytes)
+}
+fn key_of(name: List[Text]) -> Text! = fold(try message.name_wire(name))
+
+// Questions with the same key have the same answer.
+pub fn key(m: message.Message) -> Text! {
+    let q = m.queries[0]
+    return "{q.qtype} {wants_dnssec(m)} {m.header.checking_disabled} " + (try key_of(q.name))
+}
+
+pub struct Sent { pub packet: Text, id: Int, name: List[Text], qtype: Int }
+
+// The question for another server. Nothing of the asker goes with it except what is asked: no address, no options. `id` and `coins`
+// have to be random. `coins` mixes capital letters into the name, which an honest server repeats, so that a stranger
+// has more to guess. It needs 32 bytes.
+pub fn ask(m: message.Message, id: Int, coins: Text) -> Sent! {
+    let q = m.queries[0]
+    var name: List[Text] = []
+    var turn = 0
+    for label in q.name {
+        var bytes: List[Int] = []
+        for i in 0..label.len {
+            let b = label.byte(i)
+            let small = b | 32
+            if small >= 97 and small <= 122 {
+                bytes.push(if (coins.byte(turn / 8 % coins.len) >> (turn % 8) & 1) == 1 { small - 32 } else { small })
+                turn += 1
+            } else { bytes.push(b) }
+        }
+        name.push(try Text.from_bytes(bytes))
+    }
+    let out = message.Message {
+        header: message.Header {
+            id: id, response: false, opcode: 0, authoritative: false, truncated: false, recursion_desired: true,
+            recursion_available: false, authentic_data: false, checking_disabled: m.header.checking_disabled, rcode: 0
+        },
+        queries: [message.Query { name: name, qtype: q.qtype, qclass: 1 }], answers: [], authority: [], additional: [],
+        edns: Option.Some(message.Edns { udp_size: UDP_SIZE, extended_rcode: 0, version: 0, dnssec_ok: wants_dnssec(m), options: [] })
+    }
+    return Sent { packet: try message.encode(out, 512), id: id, name: name, qtype: q.qtype }
+}
+
+// The answer to exactly this question, or nothing. `exact` asks for the same capital letters. Over TCP, where a stranger can't
+// easily speak up, it is not needed, and a few servers don't repeat them.
+pub fn Sent.answer(s: Sent, packet: Text, exact: Bool) -> Option[message.Message]! {
+    let m = message.parse(packet) catch why { return Option.None }
+    if not m.header.response or m.header.id != s.id or m.header.opcode != 0 or m.queries.len != 1 { return Option.None }
+    let q = m.queries[0]
+    if q.qtype != s.qtype or q.qclass != 1 { return Option.None }
+    if exact and q.name != s.name { return Option.None }
+    if not exact and (try key_of(q.name)) != (try key_of(s.name)) { return Option.None }
+    return Option.Some(m)
+}
+
+// Whether another server should be asked instead. "There is no such name" is a good answer.
+pub fn is_useful(m: message.Message) -> Bool = (m.header.rcode == 0 or m.header.rcode == NAME_ERROR) and m.edns.map(fn(e) = e.extended_rcode).otherwise(0) == 0
+
+// What is kept of an answer.
+pub struct Kept { rcode: Int, answers: List[message.Record], authority: List[message.Record], additional: List[message.Record], pub ttl: Int }
+
+// Every server failed. That is remembered for a moment too, so that nobody asks the same again and again (RFC 9520).
+pub fn failed() -> Kept = Kept { rcode: SERVER_FAILURE, answers: [], authority: [], additional: [], ttl: 2 }
+
+const DAY = 86400
+const HOUR = 3600
+
+// Takes over what belongs to the question: records of the name that was asked, and of those that it is an alias for. Whatever
+// else a server adds to its answers is left out.
+pub fn keep(m: message.Message, to: message.Message) -> Kept! {
+    let q = to.queries[0]
+    var names = Set.of([try key_of(q.name)])
+    var parents: Set[Text] = Set.new()
+    var more = true
+    while more {
+        more = false
+        for r in m.answers {
+            let owner = try key_of(r.name)
+            if r.rtype == 5 and names.has(owner) and names.len < 64 and names.add(try fold(r.data)) { more = true }
+            if r.rtype == 39 and not parents.has(owner) and names.items().any(fn(n) = below(n, owner)) and parents.add(owner) { more = true }
+        }
+    }
+    var answers: List[message.Record] = []
+    let secure = wants_dnssec(to)
+    for r in m.answers {
+        let owner = try key_of(r.name)
+        let own = names.has(owner) or (parents.has(owner) and (r.rtype == 39 or r.rtype == 46))
+        if own and wanted(r, q.qtype, secure) { answers.push(r) }
+    }
+    let authority = m.authority.filter(fn(r) = wanted(r, q.qtype, secure))
+    let additional = m.additional.filter(fn(r) = r.rtype != 250 and wanted(r, q.qtype, secure))
+    return Kept { rcode: m.header.rcode, answers: answers, authority: authority, additional: additional, ttl: lifetime(m.header.rcode, q.qtype, answers, authority) }
+}
+
+// Whether a name in full is below another one, at the border of a label.
+fn below(name: Text, parent: Text) -> Bool {
+    var at = 0
+    while at < name.len and name.byte(at) != 0 {
+        at += 1 + name.byte(at)
+        if at < name.len and name.slice(at, name.len) == parent { return true }
+    }
+    return false
+}
+
+// Records of DNSSEC are only for those who ask for them (RFC 4035 section 3.2.1).
+fn wanted(r: message.Record, qtype: Int, secure: Bool) -> Bool = secure or r.rtype == qtype or qtype == 255 or not [46, 47, 50].contains(r.rtype)
+
+// How many seconds an answer may be used again. 0 means that it is not kept.
+fn lifetime(rcode: Int, qtype: Int, answers: List[message.Record], authority: List[message.Record]) -> Int {
+    var ttl = DAY
+    for r in answers { if r.ttl < ttl { ttl = r.ttl } }
+    if rcode == 0 and answers.any(fn(r) = r.rtype == qtype or qtype == 255) { return ttl }
+    // That something is not there counts for as long as the zone says, and not at all if it says nothing (RFC 2308).
+    for r in authority {
+        if r.rtype == 6 and r.data.len >= 22 {
+            let at = r.data.len - 4
+            let least = r.data.byte(at) * 16777216 + r.data.byte(at + 1) * 65536 + r.data.byte(at + 2) * 256 + r.data.byte(at + 3)
+            for t in [r.ttl, least, HOUR] { if t < ttl { ttl = t } }
+            return ttl
+        }
+    }
+    return 0
+}
+
+// A name with the capital letters that the asker used, as far as it ends in the same way as the question.
+fn dressed(name: List[Text], asked: List[Text]) -> List[Text]! {
+    var same = 0
+    while same < name.len and same < asked.len {
+        if (try fold(name[name.len - 1 - same])) != (try fold(asked[asked.len - 1 - same])) { break }
+        same += 1
+    }
+    var out: List[Text] = []
+    for i in 0..name.len { out.push(if i < name.len - same { name[i] } else { asked[asked.len - name.len + i] }) }
+    return out
+}
+
+fn aged(l: List[message.Record], asked: List[Text], age: Int) -> List[message.Record]! {
+    var out: List[message.Record] = []
+    for r in l {
+        var new = r
+        new.name = try dressed(r.name, asked)
+        new.ttl = if r.ttl > age { r.ttl - age } else { 0 }
+        out.push(new)
+    }
+    return out
+}
+
+// The answer for the asker, from what was kept `age` seconds ago.
+pub fn respond(to: message.Message, kept: Kept, age: Int, tcp: Bool) -> Text! {
+    var out = reply(to, kept.rcode, 0)
+    let asked = to.queries[0].name
+    out.answers = try aged(kept.answers, asked, age)
+    out.authority = try aged(kept.authority, asked, age)
+    out.additional = try aged(kept.additional, asked, age)
+    return message.encode(out, room(to, tcp))
+}
+
+fn hex(t: Text) -> Text! {
+    var bytes: List[Int] = []
+    let digits = "0123456789abcdef"
+    let tight = t.split(" ").join("")
+    for i in 0..tight.len / 2 { bytes.push(digits.find(tight.slice(i * 2, i * 2 + 1)) * 16 + digits.find(tight.slice(i * 2 + 1, i * 2 + 2))) }
+    return Text.from_bytes(bytes)
+}
+const QUESTION = "1234 0100 0001 0000 0000 0001 03576557 076578616d706c65 00 0001 0001 00 0029 1000 00008000 0000"
+fn question() -> message.Message! = message.parse(try hex(QUESTION))
+fn record(name: List[Text], rtype: Int, ttl: Int, data: Text) -> message.Record = message.Record { name: name, rtype: rtype, rclass: 1, ttl: ttl, data: data }
+fn answered(s: Sent) -> message.Message! {
+    var m = try message.parse(s.packet)
+    m.header.response = true
+    return m
+}
+fn coins() -> Text! = Text.from_bytes([165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90, 165, 90])
+fn said(packet: Text) -> Text! {
+    match try read(packet) {
+        Drop => return "nothing"
+        Question(m) => return "question"
+        Say(t) => {
+            let m = try message.parse(t)
+            expect m.header.response and not m.header.authoritative and t.slice(0, 2) == packet.slice(0, 2) and t.len <= packet.len + 11
+            return "{m.header.rcode + 16 * m.edns.map(fn(e) = e.extended_rcode).otherwise(0)}"
+        }
+    }
+}
+
+test "which questions are taken" {
+    expect (try said(try hex(QUESTION))) == "question"
+    expect (try said("")) == "nothing" and (try said("short")) == "nothing"
+    // Answers, also broken ones, are never answered.
+    expect (try said(try hex("1234 8100 0001 0000 0000 0000 00 0001 0001"))) == "nothing"
+    expect (try said(try hex("1234 ffff ffff ffff ffff ffff"))) == "nothing"
+    expect (try said(try hex("1234 0100 0001 0000 0000 0000"))) == "1"
+    expect (try said(try hex("1234 0100 0000 0000 0000 0000"))) == "1"
+    expect (try said(try hex("1234 0100 0002 0000 0000 0000 00 0001 0001 00 0001 0001"))) == "1"
+    for op in ["08", "10", "20", "28", "78"] { expect (try said(try hex("1234 {op}00 0001 0000 0000 0000 00 0001 0001"))) == "4" }
+    for t in ["00fc 0001", "00fb 0001", "0001 0003", "0001 00ff", "0029 0001", "0000 0001", "00fa 0001"] { expect (try said(try hex("1234 0100 0001 0000 0000 0000 00 {t}"))) == "5" }
+    expect (try said(try hex("1234 0100 0001 0000 0000 0001 00 0001 0001 00 0029 1000 00010000 0000"))) == "16"
+}
+
+test "the question for another server tells nothing about the asker" {
+    var m = try question()
+    m.edns = Option.Some(message.Edns { udp_size: 4096, extended_rcode: 0, version: 0, dnssec_ok: true, options: [message.EdnsOption { code: 8, data: "home" }] })
+    let s = try ask(m, 77, try coins())
+    let sent = try message.parse(s.packet)
+    let e = try sent.edns.or_fail("no EDNS")
+    expect e.options.len == 0 and e.udp_size == 1232 and e.dnssec_ok and sent.header.id == 77 and sent.header.recursion_desired
+    expect (try key_of(sent.queries[0].name)) == (try key_of(m.queries[0].name)) and sent.queries[0].name == ["WeW", "exAmPlE"]
+}
+
+test "only the answer to exactly this question is believed" {
+    let s = try ask(try question(), 77, try coins())
+    let good = try answered(s)
+    expect (try s.answer(try message.encode(good, 512), true)).is_some()
+    var m = good
+    m.header.id = 78
+    expect not (try s.answer(try message.encode(m, 512), true)).is_some()
+    m = good
+    m.header.response = false
+    expect not (try s.answer(try message.encode(m, 512), true)).is_some()
+    m = good
+    m.queries[0].qtype = 28
+    expect not (try s.answer(try message.encode(m, 512), true)).is_some()
+    m = good
+    m.queries = []
+    expect not (try s.answer(try message.encode(m, 512), true)).is_some()
+    m = good
+    m.queries[0].name = ["www", "example"]
+    expect not (try s.answer(try message.encode(m, 512), true)).is_some()
+    m.queries[0].name = ["wew", "example"]
+    expect not (try s.answer(try message.encode(m, 512), true)).is_some() and (try s.answer(try message.encode(m, 512), false)).is_some()
+    expect not (try s.answer("rubbish", true)).is_some()
+}
+
+test "records that nobody asked for are left out" {
+    let q = try question()
+    let s = try ask(q, 1, try coins())
+    var m = try answered(s)
+    let alias = ["other", "net"]
+    m.answers = [record(["bank", "example"], 1, 60, "evil"), record(alias, 1, 50, "good"), record(["wew", "example"], 5, 70, try message.name_wire(["OTHER", "net"])), record(alias, 46, 40, "sig")]
+    let k = try keep(m, q)
+    expect k.answers.len == 3 and k.answers[0].data == "good" and k.ttl == 40
+    var plain = q
+    plain.edns = Option.None
+    let l = try keep(m, plain)
+    expect l.answers.len == 2 and l.ttl == 50
+}
+
+test "aliases of a whole branch" {
+    let q = try question()
+    var m = try answered(try ask(q, 1, try coins()))
+    m.answers = [record(["example"], 39, 60, try message.name_wire(["net"])), record(["wew", "example"], 5, 60, try message.name_wire(["wew", "net"])), record(["wew", "net"], 1, 60, "abcd"), record(["ample"], 39, 60, "\0")]
+    expect (try keep(m, q)).answers.len == 3
+}
+
+test "how long answers are kept" {
+    let q = try question()
+    var m = try answered(try ask(q, 1, try coins()))
+    expect (try keep(m, q)).ttl == 0
+    let soa = "\0\0" + (try hex("00000001 00000002 00000003 00000004 0000012c"))
+    m.authority = [record(["example"], 6, 900, soa)]
+    expect (try keep(m, q)).ttl == 300
+    m.header.rcode = 3
+    expect (try keep(m, q)).ttl == 300
+    m.authority = [record(["example"], 6, 60, soa)]
+    expect (try keep(m, q)).ttl == 60
+    m.header.rcode = 0
+    m.answers = [record(q.queries[0].name, 1, 2000000, "abcd")]
+    expect (try keep(m, q)).ttl == 86400
+    // An alias that leads nowhere is an answer about something that is not there.
+    m.answers = [record(q.queries[0].name, 5, 30, "\0")]
+    m.authority = []
+    expect (try keep(m, q)).ttl == 0
+}
+
+test "the asker gets its own letters, its own number and the time that is left" {
+    let q = try question()
+    var m = try answered(try ask(q, 1, try coins()))
+    m.header.authentic_data = true
+    m.header.authoritative = true
+    m.answers = [record(m.queries[0].name, 1, 60, "abcd")]
+    m.authority = [record(["eXaMPlE"], 2, 60, "\0")]
+    let r = try message.parse(try respond(q, try keep(m, q), 25, false))
+    expect r.header.id == 0x1234 and r.queries == q.queries and r.answers[0].name == q.queries[0].name and r.answers[0].ttl == 35
+    expect r.authority[0].name == ["example"] and not r.header.authentic_data and not r.header.authoritative and r.header.recursion_available
+    expect (try message.parse(try respond(q, try keep(m, q), 100, false))).answers[0].ttl == 0
+}
+
+test "answers fit what the asker can take" {
+    var q = try question()
+    var m = try answered(try ask(q, 1, try coins()))
+    for i in 0..60 { m.answers.push(record(m.queries[0].name, 1, 60, "a{10 + i}b")) }
+    let k = try keep(m, q)
+    let big = try respond(q, k, 0, false)
+    expect big.len <= 1232 and not (try message.parse(big)).header.truncated
+    q.edns = Option.None
+    let small = try message.parse(try respond(q, k, 0, false))
+    expect small.header.truncated and small.answers.len == 0
+    expect (try message.parse(try respond(q, k, 0, true))).answers.len == 60
+}

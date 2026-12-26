@@ -13,19 +13,32 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: GoreeCloud/codi
-          ref: 1f050263a2e5f610f72a16bbd9b139dda830c873
+          ref: fec00bfb3277ccc6d022160ef021b90c03f03a27
           path: .codi-compiler
           persist-credentials: false
       - run: rustup toolchain install 1.99.1 --profile minimal
       - run: cargo +1.99.1 build --release --locked --manifest-path .codi-compiler/Cargo.toml
       - run: .codi-compiler/target/release/codi test src/dns/question.codi
-      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi src/dns/message.codi src/dns/compare.codi --check
+      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi src/dns/message.codi src/dns/compare.codi src/dns/address.codi src/dns/forward.codi src/dns/cache.codi src/dns/config.codi src/dns/server.codi --check
       - run: .codi-compiler/target/release/codi test src/dns/message.codi
+      - run: .codi-compiler/target/release/codi test src/dns/address.codi
+      - run: .codi-compiler/target/release/codi test src/dns/forward.codi
+      - run: .codi-compiler/target/release/codi test src/dns/cache.codi
+      - run: .codi-compiler/target/release/codi test src/dns/config.codi
       - run: .codi-compiler/target/release/codi test src/dns/fixture.codi
-        env:
-          CODI_CFLAGS: "-D_GNU_SOURCE -Werror=implicit-function-declaration" # Codi issue #44; remove after verified upstream fix
       - run: .codi-compiler/target/release/codi build src/dns/compare.codi -o compare
       - run: python3 -m venv venv && venv/bin/pip install --no-deps --require-hashes -r tests/conformance/requirements.txt
       # The first seed never changes, so a failure can be repeated. The second is new in every run and is printed.
       - run: venv/bin/python tests/conformance/compare.py ./compare --messages 5000 --damaged 40000 --seed 1
       - run: venv/bin/python tests/conformance/compare.py ./compare --messages 5000 --damaged 40000 --seed "$GITHUB_RUN_ID"
+      - run: python3 tests/conformance/addresses.py ./compare --seed "$GITHUB_RUN_ID"
+      - run: |
+          .codi-compiler/target/release/codi build src/dns/server.codi -o gcdns
+          ./gcdns check examples/home.json
+          venv/bin/python tests/service/forwarding.py ./gcdns --rounds 100 --seed "$GITHUB_RUN_ID"
+      - run: |
+          .codi-compiler/target/release/codi build src/dns/server.codi -o gcdns-thread
+          venv/bin/python tests/service/forwarding.py ./gcdns-thread --rounds 20 --seed "$GITHUB_RUN_ID"
+        env:
+          CODI_CC: gcc
+          CODI_CFLAGS: "-fsanitize=thread -O1 -g"
