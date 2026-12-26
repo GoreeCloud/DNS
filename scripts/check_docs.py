@@ -1,10 +1,10 @@
 from pathlib import Path
 from urllib.parse import unquote
 import re
-required=['README.md','DESCRIPTION.md','PROJECT.md','ROADMAP.md','PLANNED FEATURES.md','IMPLEMENTED FEATURES.md','ARCHITECTURE.md','SECURITY.md','PRIVACY.md','CHANGELOG.md','LICENSE','AGENTS.md']
+required=['README.md','DESCRIPTION.md','PROJECT.md','ROADMAP.md','PLANNED FEATURES.md','IMPLEMENTED FEATURES.md','ARCHITECTURE.md','SECURITY.md','PRIVACY.md','CHANGELOG.md','LICENSE','AGENTS.md','docs/CHANGELOGS.md','docs/IMPLEMENTED FEATURES.md','docs/PLANNED FEATURES.md','docs/ROADMAP.md','docs/COMPETITIVE-OBJECTIVES.md','docs/INTEGRATIONS.md','docs/threat-model.md']
 for name in required:
     assert Path(name).is_file() and Path(name).stat().st_size, name
-for file in Path('.').glob('*.md'):
+for file in [*Path('.').glob('*.md'),*Path('docs').glob('*.md')]:
     content=file.read_text(encoding='utf-8')
     assert content.startswith('# '),file
     for link in re.findall(r'\]\(([^)]+)\)',content):

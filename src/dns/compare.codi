@@ -1,0 +1,66 @@
+// SPDX-License-Identifier: Apache-2.0
+// Test tool, not a DNS server: reads one packet per line as hex and prints what the message reader made of it,
+// so that tests/conformance/compare.py can hold it against another implementation.
+use message
+
+const DIGITS = "0123456789abcdef"
+
+fn to_hex(t: Text) -> Text {
+    var parts: List[Text] = []
+    for i in 0..t.len {
+        let b = t.byte(i)
+        parts.push(DIGITS.slice(b / 16, b / 16 + 1) + DIGITS.slice(b % 16, b % 16 + 1))
+    }
+    return parts.join("")
+}
+
+fn digit(c: Int) -> Int! {
+    if c >= 48 and c <= 57 { return c - 48 }
+    if c >= 97 and c <= 102 { return c - 87 }
+    fail "not hex"
+}
+
+fn from_hex(t: Text) -> Text! {
+    if t.len % 2 != 0 { fail "odd hex" }
+    var bytes: List[Int] = []
+    for i in 0..t.len / 2 { bytes.push((try digit(t.byte(i * 2))) * 16 + (try digit(t.byte(i * 2 + 1)))) }
+    return Text.from_bytes(bytes)
+}
+
+fn bit(b: Bool) -> Text = if b { "1" } else { "0" }
+
+fn records(name: Text, l: List[message.Record]) -> Text! {
+    var out = " | {name}"
+    for r in l { out += " {to_hex(try message.name_wire(r.name))}/{r.rtype}/{r.rclass}/{r.ttl}/{to_hex(r.data)}" }
+    return out
+}
+
+fn show(m: message.Message) -> Text! {
+    let h = m.header
+    let flags = bit(h.response) + bit(h.authoritative) + bit(h.truncated) + bit(h.recursion_desired) + bit(h.recursion_available) + bit(h.authentic_data) + bit(h.checking_disabled)
+    var out = "{h.id} {flags} {h.opcode} {h.rcode} | Q"
+    for q in m.queries { out += " {to_hex(try message.name_wire(q.name))}/{q.qtype}/{q.qclass}" }
+    out += (try records("AN", m.answers)) + (try records("AU", m.authority)) + (try records("AD", m.additional)) + " | E"
+    match m.edns {
+        Some(e) => {
+            out += " {e.udp_size}/{e.extended_rcode}/{e.version}/{bit(e.dnssec_ok)}"
+            for o in e.options { out += " {o.code}:{to_hex(o.data)}" }
+        }
+        None => {}
+    }
+    return out
+}
+
+fn line(t: Text) -> Text! {
+    let m = try message.parse(try from_hex(t))
+    return "ok {try show(m)} | W {to_hex(try message.encode(m, 65535))}"
+}
+
+fn main() -> ! uses io {
+    while true {
+        match read_line() {
+            Some(t) => print(line(t) catch reason { "refused {reason}" })
+            None => return
+        }
+    }
+}

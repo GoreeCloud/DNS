@@ -8,6 +8,8 @@ Run `codi test src/dns/question.codi` with that compiler. Eight groups cover nor
 
 Codi's networking documentation at the pinned revision explicitly lacks UDP. Track [Codi issue 43](https://github.com/GoreeCloud/codi/issues/43) for bounded datagram primitives. TCP and TLS are available in the library but have not yet been qualified for DNS in this product. No cryptography is implemented here. Interim Go code is permissible only for qualified gaps and remains subject to migration and disclosure review.
 
+Whole messages are read by the newer [message codec](message-codec.md).
+
 [DNS-001](https://github.com/GoreeCloud/DNS/issues/1) remains open. No live DNS changes.
 
 ## Native TCP fixture (stacked development increment)

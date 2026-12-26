@@ -1,0 +1,18 @@
+# Changelogs
+
+Nothing has been released. The [product changelog](../CHANGELOG.md) covers the plan, this page covers the code.
+
+## 2026-12-26: whole DNS messages
+
+- Added a reader and writer for whole DNS messages in Codi: all sections, compressed names and EDNS. See [message codec](message-codec.md).
+- Added a comparison with an independent implementation, with damaged packets, to every test run.
+- Added the [threat model](threat-model.md).
+- Security: names may only point to earlier names, and pointer chains count as work.
+
+## 2026-12-26: TCP fixture
+
+- Added a synthetic answer and one bounded exchange over local TCP ([pull request 3](https://github.com/GoreeCloud/DNS/pull/3)).
+
+## 2026-12-26: first question reader
+
+- Added a strict reader for one classic question ([pull request 2](https://github.com/GoreeCloud/DNS/pull/2)).
