@@ -1,0 +1,2 @@
+# Known issues and constraints
+Historical source availability not established; historical failures are not current defects. No runtime implementation, conformance, performance or platform qualification. Need Codi capability and upstream audit, Apple entitlement/VPN coexistence tests, migration semantics, DNS filtering limitations, authoritative isolation and DNSSEC rewrite semantics. Never represent DNS as full anonymity or complete ad blocking. No current production change.

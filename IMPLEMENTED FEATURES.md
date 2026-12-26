@@ -1,0 +1,2 @@
+# Implemented features
+No executable DNS functionality, native application, release, MIPS qualification or deployment verified. Documentation baseline only. Do not infer implementation from historical notifications, mockups, dependencies or roadmap. Record future features against exact commit, tests, artifact and live acceptance separately.

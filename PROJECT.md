@@ -1,0 +1,2 @@
+# Project mandate
+I establish GoreeCloud DNS as a first-party, native, independently self-hosted alternative to the five reference products. The goal is unified resolution, network protection, authoritative DNS, administration and portable device protection. Build real functionality and preserve existing service continuity until qualified migration. One source identity; no unverified claim of historical restoration. No public access to operator infrastructure; independent installers supply their own endpoints and accounts. Planning edition only.
