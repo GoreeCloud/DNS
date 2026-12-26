@@ -7,21 +7,31 @@
 use address
 use cache
 use config
+use cookies
 use forward
+use limits
 use message
 use std.files
 use std.net
 use std.random
 use std.tasks
+use std.time
 
 // Times in thousandths of a second. An asker usually gives up after five seconds.
 const PATIENCE = 5000
 const FIRST_TRY = 800
 const NEXT_TRY = 1500
 const REST = 10000
+// Work that is done at the same time over UDP and TCP, for all addresses together. One asker gets three eighths of the first and a
+// quarter of the second, so the others always find a place.
+const PACKETS = 160
+const CALLS = 64
+fn share_of(all: Int, places: Int, most: Int) -> Int = if all / places > most { most } else { all / places }
+fn packets_at_once(c: config.Config) -> Int = share_of(PACKETS, c.listen.len, 128)
+fn calls_at_once(c: config.Config) -> Int = share_of(CALLS, c.listen.len, 32)
 
 // `resting`: until when each server is left alone, because it did not answer.
-struct Service { config: config.Config, cache: cache.Cache, resting: tasks.Shared[List[Int]] }
+struct Service { config: config.Config, cache: cache.Cache, resting: tasks.Shared[List[Int]], limits: limits.Limits, jar: cookies.Jar }
 
 fn over_udp(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.Message]! uses net.connect, clock, random {
     let sent = try forward.ask(m, try random.int(0, 65536), try random.bytes(32))
@@ -127,20 +137,65 @@ fn Service.solve(s: Service, m: message.Message, tcp: Bool) -> Text! uses net.co
     return forward.respond(m, kept, 0, tcp)
 }
 
+// Gives the answer from memory, or lets the asker wait in line for another server.
+fn Service.work(s: Service, m: message.Message, who: Text, tcp: Bool) -> Option[Text]! uses net.connect, clock, random {
+    match try s.cache.find(try forward.key(m), clock_ms()) { Some(f) => return Option.Some(try forward.respond(m, f.what, f.age, tcp)), None => {} }
+    let done = try s.limits.within(who, packets_at_once(s.config) * 3 / 8, clock_ms(), fn() = s.solve(m, tcp))
+    // Too many at once. A quick no lets the asker try another resolver, or this one again.
+    return if done.is_some() { done } else { Option.Some(try forward.failure(m, forward.SERVER_FAILURE)) }
+}
+
 fn Service.answer(s: Service, packet: Text, from: Text, tcp: Bool) -> Option[Text]! uses net.connect, clock, random {
-    let known = address.any_has(s.config.allow, try address.parse(from))
+    let place = try address.parse(from)
+    let known = address.any_has(s.config.allow, place)
     match try forward.read(packet) {
         Drop => return Option.None
         // Strangers get a short no to a whole question, and nothing to anything else.
         Say(t) => return if known { Option.Some(t) } else { Option.None }
-        Question(m) => return Option.Some(if known { try s.solve(m, tcp) } else { try forward.failure(m, forward.REFUSED) })
+        Greeting(m) => return if known { try s.greet(m, place) } else { Option.None }
+        Question(m) => {
+            if not known { return Option.Some(try forward.failure(forward.with_options(m, []), forward.REFUSED)) }
+            let who = try place.asker()
+            match try s.jar.look(m, try place.key(), time.now().ns / time.SECOND) {
+                Nothing => return s.metered(forward.with_options(m, []), who, tcp, false, tcp)
+                Broken => return Option.Some(try forward.failure(forward.with_options(m, []), forward.FORMAT_ERROR))
+                Some(c) => return s.metered(forward.with_options(m, [c.answer]), who, tcp or c.proven, true, tcp)
+            }
+        }
+    }
+}
+// `sure`: the address is not made up. Those questions are counted apart, so a stranger who uses the address of somebody else can't
+// take that one's share.
+fn Service.metered(s: Service, m: message.Message, who: Text, sure: Bool, cookie: Bool, tcp: Bool) -> Option[Text]! uses net.connect, clock, random {
+    let name = if sure { "sure " + who } else { who }
+    if try s.limits.take(name, clock_ms()) { return s.work(m, name, tcp) }
+    // A few short answers are enough to show an honest asker how to go on. To more than that, nobody listens.
+    if sure or not (try s.limits.take_rarely("few " + who, clock_ms())) { return Option.None }
+    return Option.Some(if cookie { try forward.bad_cookie(m) } else { try forward.come_over_tcp(m) })
+}
+// Only a cookie, and no question.
+fn Service.greet(s: Service, m: message.Message, place: address.Address) -> Option[Text]! uses clock, random {
+    if not (try s.limits.take(try place.asker(), clock_ms())) { return Option.None }
+    match try s.jar.look(m, try place.key(), time.now().ns / time.SECOND) {
+        Some(c) => {
+            let q = forward.with_options(m, [c.answer])
+            return Option.Some(if c.sent and not c.proven { try forward.bad_cookie(q) } else { try forward.failure(q, 0) })
+        }
+        _ => return Option.Some(try forward.failure(forward.with_options(m, []), forward.FORMAT_ERROR))
     }
 }
 
-// One connection may ask several questions, one after another.
 fn Service.talk(s: Service, c: net.Connection) -> ! uses net.connect, clock, random {
     let from = c.address()
-    if not address.any_has(s.config.allow, try address.parse(from)) { return }
+    let place = try address.parse(from)
+    if not address.any_has(s.config.allow, place) { return }
+    let done = try s.limits.within("line " + (try place.asker()), calls_at_once(s.config) / 4, clock_ms(), fn() -> Bool! {
+        try s.listen_to(c, from)
+        return true
+    })
+}
+// One connection may ask several questions, one after another.
+fn Service.listen_to(s: Service, c: net.Connection, from: Text) -> ! uses net.connect, clock, random {
     for i in 0..1000 {
         // Whoever is silent for too long, or goes away, has said enough. That is no trouble.
         let packet = tasks.within(10000, fn() -> Text! = if c.next() { try frame(c) } else { "" }) catch why { return }
@@ -161,9 +216,7 @@ fn place(at: Text, port: Int, at_once: Int, limit: Int) -> net.Server {
 // Opens every place first, so that either all of them work or the program ends with a clear message.
 fn open(c: config.Config, i: Int, packets: List[net.PacketListener], calls: List[net.Listener], work: fn(List[net.PacketListener], List[net.Listener]) -> !) -> ! uses net.listen {
     if i == c.listen.len { return work(packets, calls) }
-    let udp = 160 / c.listen.len
-    let tcp = 64 / c.listen.len
-    try net.listen_packets(place(c.listen[i], c.port, if udp > 64 { 64 } else { udp }, PATIENCE + 1000), fn(p) = net.listen(place(c.listen[i], c.port, if tcp > 32 { 32 } else { tcp }, 300000), fn(l) -> ! {
+    try net.listen_packets(place(c.listen[i], c.port, packets_at_once(c), PATIENCE + 1000), fn(p) = net.listen(place(c.listen[i], c.port, calls_at_once(c), 300000), fn(l) -> ! {
         var more = packets
         more.push(p)
         var others = calls
@@ -177,8 +230,8 @@ fn told(why: Text) uses io { print_error("trouble: {why}") }
 fn serve(c: config.Config) -> ! uses io, net, clock, random {
     var none: List[Int] = []
     for u in c.upstreams { none.push(0) }
-    try cache.open(c.cache, fn(k) = tasks.share(none, fn(resting) -> ! {
-        let s = Service { config: c, cache: k, resting: resting }
+    try cache.open(c.cache, fn(k) = limits.open(c.rate, fn(l) = cookies.open(time.now().ns / time.SECOND, fn(jar) = tasks.share(none, fn(resting) -> ! {
+        let s = Service { config: c, cache: k, resting: resting, limits: l, jar: jar }
         try open(c, 0, [], [], fn(packets, calls) -> ! {
             print("ready: {c.listen.len} address(es), port {c.port}")
             var ways: List[Int] = []
@@ -188,7 +241,7 @@ fn serve(c: config.Config) -> ! uses io, net, clock, random {
                 return true
             })
         })
-    }))
+    }))))
     print("stopped")
 }
 

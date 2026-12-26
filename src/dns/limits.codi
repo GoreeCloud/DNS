@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: Apache-2.0
+// How much one asker may take, so that a single device, broken or hostile, can't use up the resolver for the others.
+// Kept in memory only, for as long as somebody asks.
+use std.random
+use std.tasks
+
+const PARTS = 64
+// Askers in one part. The one that was quiet for longest has to go when there are more.
+const MOST = 64
+
+// `left`: questions that are still free, in thousandths. `busy`: how many are being worked on. `free`: whether the last one was let in.
+struct Asker { left: Int, at: Int, busy: Int, free: Bool }
+pub struct Limits { parts: List[tasks.Shared[Map[Text, Asker]]], rate: Int, seed: Int }
+
+// `rate` questions in a second, and as many at once after a quiet second.
+pub fn open[T](rate: Int, work: fn(Limits) -> T!) -> T! uses random = parts([], rate, try random.int(1, 1 << 40), work)
+fn parts[T](have: List[tasks.Shared[Map[Text, Asker]]], rate: Int, seed: Int, work: fn(Limits) -> T!) -> T! {
+    if have.len == PARTS { return work(Limits { parts: have, rate: rate, seed: seed }) }
+    let empty: Map[Text, Asker] = Map.new()
+    return tasks.share(empty, fn(p) -> T! {
+        var more = have
+        more.push(p)
+        return parts(more, rate, seed, work)
+    })
+}
+
+fn Limits.change(l: Limits, who: Text, now: Int, work: fn(Asker) -> Asker) -> Asker! {
+    var n = l.seed
+    for i in 0..who.len { n = wrap_mul(n ^ who.byte(i), 1099511628211) }
+    for i in 0..2 { n = wrap_mul(n ^ (n >> 32 & 0xffffffff), 0x1e3779b97f4a7c15) }
+    let fresh = Asker { left: l.rate * 1000, at: now, busy: 0, free: true }
+    let after = try l.parts[(n >> 40 & 0x7fffff) % PARTS].change(fn(old) -> Map[Text, Asker]! {
+        var new = old
+        let was = new.take(who).otherwise(fresh)
+        if new.len() >= MOST { let gone = new.remove(quietest(new)) }
+        // At the end again, so the first ones are those that were quiet for longest.
+        new.set(who, work(was))
+        return new
+    })
+    return after.get(who).otherwise(fresh)
+}
+// The first one that has nothing running, because its number would be wrong afterwards.
+fn quietest(all: Map[Text, Asker]) -> Text {
+    let l = all.entries()
+    for e in l { if e.value.busy == 0 { return e.key } }
+    return l[0].key
+}
+
+// Counts one question. False if this asker has none left for the moment.
+pub fn Limits.take(l: Limits, who: Text, now: Int) -> Bool! = l.pay(who, now, 1000)
+// Counts something that is only allowed ten times in a second.
+pub fn Limits.take_rarely(l: Limits, who: Text, now: Int) -> Bool! = l.pay(who, now, l.rate * 100)
+fn Limits.pay(l: Limits, who: Text, now: Int, price: Int) -> Bool! {
+    let most = l.rate * 1000
+    let after = try l.change(who, now, fn(a) -> Asker {
+        let passed = if now > a.at { if now - a.at > 1000 { 1000 } else { now - a.at } } else { 0 }
+        let full = a.left + passed * l.rate
+        let left = if full > most { most } else { full }
+        let free = left >= price
+        return Asker { left: if free { left - price } else { left }, at: if now > a.at { now } else { a.at }, busy: a.busy, free: free }
+    })
+    return after.free
+}
+
+// Does the work if this asker has fewer than `most` running. None if not.
+pub fn Limits.within[T](l: Limits, who: Text, most: Int, now: Int, work: fn() -> T!) -> Option[T]! {
+    let after = try l.change(who, now, fn(a) = Asker { left: a.left, at: a.at, busy: a.busy + 1, free: a.free })
+    if after.busy > most {
+        try l.done(who, now)
+        return Option.None
+    }
+    let result = tasks.alone(work) catch why {
+        try l.done(who, now)
+        fail why
+    }
+    try l.done(who, now)
+    return Option.Some(result)
+}
+fn Limits.done(l: Limits, who: Text, now: Int) -> ! { let after = try l.change(who, now, fn(a) = Asker { left: a.left, at: a.at, busy: if a.busy > 0 { a.busy - 1 } else { 0 }, free: a.free }) }
+
+fn count(l: Limits, who: Text, times: Int, now: Int) -> Int! {
+    var n = 0
+    for i in 0..times { if try l.take(who, now) { n += 1 } }
+    return n
+}
+
+test "so many in a second, and no more" uses random {
+    let done = try open(10, fn(l) -> Bool! {
+        expect (try count(l, "a", 25, 1000)) == 10 and (try count(l, "b", 5, 1000)) == 5
+        expect (try count(l, "a", 25, 1000)) == 0 and (try count(l, "a", 25, 1500)) == 5 and (try count(l, "a", 25, 1549)) == 0
+        expect (try count(l, "a", 25, 9000)) == 10 and (try count(l, "a", 5, 8000)) == 0
+        return true
+    })
+}
+test "ten in a second, whatever the rate" uses random {
+    for rate in [10, 200, 100000] {
+        let done = try open(rate, fn(l) -> Bool! {
+            var n = 0
+            for i in 0..50 { if try l.take_rarely("a", 0) { n += 1 } }
+            expect n == 10
+            return true
+        })
+    }
+}
+test "eight tasks can't take more together" uses random {
+    let done = try open(50, fn(l) -> Bool! {
+        let all = try tasks.map([1, 2, 3, 4, 5, 6, 7, 8], fn(i) = count(l, "a", 20, 0))
+        expect all.fold(0, fn(a, b) = a + b) == 50
+        return true
+    })
+}
+test "a place is given back, also after a mistake" uses random {
+    let done = try open(10, fn(l) -> Bool! {
+        for i in 0..5 {
+            let wrong = l.within("a", 1, 0, fn() -> Int! { fail "no" }) catch why { Option.None }
+            expect not wrong.is_some()
+        }
+        let outer = try l.within("a", 1, 0, fn() -> Bool! {
+            expect not (try l.within("a", 1, 0, fn() -> Int! = 1)).is_some()
+            expect (try l.within("b", 1, 0, fn() -> Int! = 1)).is_some()
+            return true
+        })
+        expect outer.is_some() and (try l.within("a", 1, 0, fn() -> Int! = 1)).is_some()
+        return true
+    })
+}
+test "many askers cost no more than a few" uses random {
+    let done = try open(10, fn(l) -> Bool! {
+        for i in 0..10000 { let one = try l.take("asker {i}", 0) }
+        for p in l.parts { expect (try p.get()).len() <= MOST }
+        return true
+    })
+}

@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: Apache-2.0
+// DNS cookies (RFC 7873). An asker that sends back what it got here before has shown that its address is not made up.
+//
+// The part of the server is 4 bytes with the time, and 28 bytes that only this program can make: nothing at all, sealed with a key,
+// "about" the asker's own part, the time and its address. So AES-256-GCM of the system's OpenSSL vouches for it, and there is no
+// cryptography of our own. RFC 9018 describes another form with SipHash, for several servers behind one address.
+use message
+use std.sealing
+use std.tasks
+
+const COOKIE = 10
+const HOUR = 3600
+const DAY = 86400
+
+struct Keys { new: sealing.Key, old: sealing.Key, since: Int }
+pub struct Jar { keys: tasks.Shared[Keys] }
+
+// `answer` goes into the answer. `sent` says that the asker sent something from a server, right or wrong.
+pub struct Cookie { pub proven: Bool, pub sent: Bool, pub answer: message.EdnsOption }
+pub enum Seen { Nothing, Broken, Some(Cookie) }
+
+pub fn open[T](now: Int, work: fn(Jar) -> T!) -> T! uses random = tasks.share(Keys { new: sealing.new_key(), old: sealing.new_key(), since: now }, fn(k) = work(Jar { keys: k }))
+
+// A key makes cookies for a day, and is good for one more hour after that.
+fn Jar.now(j: Jar, now: Int) -> Keys! uses random {
+    let have = try j.keys.get()
+    if now - have.since < DAY { return have }
+    let next = sealing.new_key()
+    return j.keys.change(fn(k) -> Keys! = if now - k.since < DAY { k } else { Keys { new: next, old: k.new, since: now } })
+}
+
+fn four(n: Int) -> Text! = Text.from_bytes([n >> 24 & 255, n >> 16 & 255, n >> 8 & 255, n & 255])
+fn about(client: Text, time: Text, from: Text) -> Text = "dns cookie " + client + time + from
+
+fn make(k: sealing.Key, client: Text, from: Text, now: Int) -> Text! uses random {
+    let time = try four(now)
+    let sealed = try k.seal("", about(client, time, from))
+    return client + time + sealed.slice(1, sealed.len)
+}
+
+// What the cookie of a question says about its sender. `from` is the address in one fixed form.
+pub fn Jar.look(j: Jar, m: message.Message, from: Text, now: Int) -> Seen! uses random {
+    let options = m.edns.map(fn(e) = e.options).otherwise([])
+    let c = match options.find(fn(o) = o.code == COOKIE) { Some(o) => o.data, None => return Seen.Nothing }
+    if c.len != 8 and (c.len < 16 or c.len > 40) { return Seen.Broken }
+    let client = c.slice(0, 8)
+    let keys = try j.now(now)
+    if c.len == 40 {
+        let time = c.slice(8, 12)
+        let made = time.byte(0) * 16777216 + time.byte(1) * 65536 + time.byte(2) * 256 + time.byte(3)
+        if made >= now - HOUR and made <= now + 300 {
+            for k in [keys.new, keys.old] {
+                if opens(k, (try Text.from_bytes([1])) + c.slice(12, 40), about(client, time, from)) {
+                    // The same one again for half an hour. A key that is on its way out makes no difference to the asker.
+                    let same = made > now - HOUR / 2 and made >= keys.since
+                    return Seen.Some(Cookie { proven: true, sent: true, answer: message.EdnsOption { code: COOKIE, data: if same { c } else { try make(keys.new, client, from, now) } } })
+                }
+            }
+        }
+    }
+    return Seen.Some(Cookie { proven: false, sent: c.len > 8, answer: message.EdnsOption { code: COOKIE, data: try make(keys.new, client, from, now) } })
+}
+fn opens(k: sealing.Key, sealed: Text, what: Text) -> Bool {
+    let empty = k.open(sealed, what) catch why { return false }
+    return empty == ""
+}
+
+const T0 = 1800000000
+fn asked(cookie: Text) -> message.Message = message.Message {
+    header: message.Header { id: 1, response: false, opcode: 0, authoritative: false, truncated: false, recursion_desired: true, recursion_available: false, authentic_data: false, checking_disabled: false, rcode: 0 },
+    queries: [], answers: [], authority: [], additional: [],
+    edns: Option.Some(message.Edns { udp_size: 1232, extended_rcode: 0, version: 0, dnssec_ok: false, options: [message.EdnsOption { code: 3, data: "" }, message.EdnsOption { code: COOKIE, data: cookie }] })
+}
+fn known(j: Jar, cookie: Text, from: Text, now: Int) -> Cookie! uses random = match try j.look(asked(cookie), from, now) { Some(c) => c, _ => fail "no cookie" }
+
+test "a cookie that comes back proves the address, for an hour" uses random {
+    let done = try open(T0, fn(j) -> Bool! {
+        let first = try known(j, "12345678", "home", T0)
+        let c = first.answer.data
+        expect not first.proven and not first.sent and c.len == 40 and c.starts_with("12345678")
+        let again = try known(j, c, "home", T0 + 60)
+        expect again.proven and again.answer.data == c
+        let later = try known(j, c, "home", T0 + 3000)
+        expect later.proven and later.answer.data != c and (try known(j, later.answer.data, "home", T0 + 6000)).proven
+        expect (try known(j, c, "home", T0 + 3600)).proven and not (try known(j, c, "home", T0 + 3601)).proven
+        expect (try known(j, c, "home", T0 - 300)).proven and not (try known(j, c, "home", T0 - 301)).proven
+        return true
+    })
+}
+test "every changed byte, another address and another server are noticed" uses random {
+    let done = try open(T0, fn(j) -> Bool! {
+        let c = (try known(j, "12345678", "home", T0)).answer.data
+        for i in 0..40 { expect not (try known(j, c.slice(0, i) + (try Text.from_bytes([c.byte(i) ^ 1])) + c.slice(i + 1, 40), "home", T0)).proven }
+        expect not (try known(j, c, "away", T0)).proven and (try known(j, c, "away", T0)).sent
+        expect not (try known(j, c.slice(0, 39), "home", T0)).proven
+        return open(T0, fn(other) -> Bool! {
+            expect not (try known(other, c, "home", T0)).proven
+            return true
+        })
+    })
+}
+test "keys change every day, and nobody notices" uses random {
+    let done = try open(T0, fn(j) -> Bool! {
+        let end = T0 + DAY - 60
+        let c = (try known(j, "12345678", "home", end)).answer.data
+        let over = try known(j, c, "home", end + 120)
+        expect over.proven and over.answer.data != c and (try known(j, over.answer.data, "home", end + 180)).proven
+        // Two days later the old key is gone.
+        let much = try known(j, "12345678", "home", end + 2 * DAY)
+        return true
+    })
+}
+test "sizes that can't be are broken" uses random {
+    let done = try open(T0, fn(j) -> Bool! {
+        for n in [0, 7, 9, 15, 41, 100] {
+            var t = ""
+            for i in 0..n { t += "x" }
+            match try j.look(asked(t), "home", T0) { Broken => {}, _ => fail "{n} bytes" }
+        }
+        var m = asked("")
+        m.edns = Option.None
+        match try j.look(m, "home", T0) { Nothing => {}, _ => fail "a cookie from nowhere" }
+        return true
+    })
+}
