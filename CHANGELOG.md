@@ -13,3 +13,6 @@ Added a message reader and writer in Codi, a comparison with an independent impl
 
 ## Development increment: forwarding
 Added a development version of a forwarding resolver with a cache. See [forwarding](docs/forwarding.md). Not released or deployed.
+
+## Development increment: limits and cookies
+Each asker gets a share, and cookies show that an address is real. See [forwarding](docs/forwarding.md).
