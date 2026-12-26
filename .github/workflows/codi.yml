@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: GoreeCloud/codi
-          ref: c8b6fa414816895617b64cda687dc4a3f48a7999 # Codi pull request 47, for packets. Move to main before this is merged.
+          ref: fec00bfb3277ccc6d022160ef021b90c03f03a27
           path: .codi-compiler
           persist-credentials: false
       - run: rustup toolchain install 1.99.1 --profile minimal
@@ -26,8 +26,6 @@ jobs:
       - run: .codi-compiler/target/release/codi test src/dns/cache.codi
       - run: .codi-compiler/target/release/codi test src/dns/config.codi
       - run: .codi-compiler/target/release/codi test src/dns/fixture.codi
-        env:
-          CODI_CFLAGS: "-D_GNU_SOURCE -Werror=implicit-function-declaration" # Codi issue #44; remove after verified upstream fix
       - run: .codi-compiler/target/release/codi build src/dns/compare.codi -o compare
       - run: python3 -m venv venv && venv/bin/pip install --no-deps --require-hashes -r tests/conformance/requirements.txt
       # The first seed never changes, so a failure can be repeated. The second is new in every run and is printed.
@@ -38,11 +36,9 @@ jobs:
           .codi-compiler/target/release/codi build src/dns/server.codi -o gcdns
           ./gcdns check examples/home.json
           venv/bin/python tests/service/forwarding.py ./gcdns --rounds 100 --seed "$GITHUB_RUN_ID"
-        env:
-          CODI_CFLAGS: "-D_GNU_SOURCE -Werror=implicit-function-declaration" # Codi issue #44
       - run: |
           .codi-compiler/target/release/codi build src/dns/server.codi -o gcdns-thread
           venv/bin/python tests/service/forwarding.py ./gcdns-thread --rounds 20 --seed "$GITHUB_RUN_ID"
         env:
           CODI_CC: gcc
-          CODI_CFLAGS: "-D_GNU_SOURCE -fsanitize=thread -O1 -g"
+          CODI_CFLAGS: "-fsanitize=thread -O1 -g"
