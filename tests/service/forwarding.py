@@ -92,7 +92,7 @@ class Server:
 class Resolver:
     def __init__(self, program, folder, servers, allow=("127.0.0.1", "127.0.1.0/24", "::1"), listen=("127.0.0.1",), cache=8192, rate=100000):
         s = socket.socket(); s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]; s.close()
-        f = Path(folder) / f"{self.port}.json"; f.write_text(json.dumps({"listen": listen, "port": self.port, "allow": allow, "upstreams": [{"address": "127.0.0.1", "port": getattr(x, "port", x)} for x in servers], "cache": cache, "rate": rate}))
+        f = Path(folder) / f"{self.port}.json"; f.write_text(json.dumps({"listen": listen, "port": self.port, "allow": allow, "upstreams": [x if isinstance(x, dict) else {"address": "127.0.0.1", "port": getattr(x, "port", x)} for x in servers], "cache": cache, "rate": rate}))
         self.p = subprocess.Popen([program, "serve", str(f)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace"); self.err = []
         first = self.p.stdout.readline(); ok(first.startswith("ready"), "it starts", first)
         threading.Thread(target=lambda: self.err.extend(self.p.stderr), daemon=True).start()

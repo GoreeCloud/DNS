@@ -1,6 +1,6 @@
 # Forwarding resolver
 
-`src/dns/server.codi` is the first part of GoreeCloud DNS that answers questions. It takes them over UDP and TCP, asks other servers, and remembers answers in memory. **It is a development version.** Nothing is released or deployed, it does not check DNSSEC itself, and it does not filter anything.
+`src/dns/server.codi` is the first part of GoreeCloud DNS that answers questions. It takes them over UDP and TCP, asks other servers, and remembers answers in memory. **It is a development version.** Nothing is released or deployed, and it does not filter anything. [DNSSEC](dnssec.md) is checked if Unbound runs behind it.
 
 ## Try it
 
@@ -18,7 +18,7 @@ The addresses of the servers in the example belong to nobody. Put in your own.
 | `listen` | 1 to 8 addresses of this computer |
 | `port` | The same one for UDP and TCP. 53 if it is left out |
 | `allow` | Networks that may ask. Required. Networks at home, or public ones of at most /24 or /48 |
-| `upstreams` | 1 to 8 servers, as addresses, in the order in which they are asked |
+| `upstreams` | 1 to 8 servers, as addresses, in the order in which they are asked. `checks_dnssec` is for [our own validator](dnssec.md) |
 | `cache` | How many answers are remembered, 0 to 1000000. 8192 if it is left out |
 | `rate` | How many questions one asker may send in a second, 10 to 100000. 200 if it is left out |
 
@@ -30,7 +30,7 @@ A setting that is unknown, missing or doubled is an error. If one of the places 
 - **Other servers learn only the question.** The address and all EDNS options of the asker stay here.
 - **An answer has to fit its question:** the same number, name, type and capital letters, from the address and port that was asked. The letters are mixed at random and every question gets a new port, so a stranger has to guess more. After 20 packets that don't fit, or if the letters come back changed, it asks over TCP.
 - **Only what belongs to the question is passed on:** records of the name itself and of its aliases.
-- **Nothing is claimed that was not checked.** The marks AD and AA are never set, whatever the other server says.
+- **Nothing is claimed that was not checked.** The mark AA is never set. AD is only set if [our own validator](dnssec.md) has proven the answer, whatever another server says.
 - **Never half an answer.** What is too long for UDP comes back empty and marked, and the asker tries again over TCP. More than 1232 bytes are never sent in one packet.
 - **Many who ask the same at once** are one question to a server.
 - **A server that does not answer** is asked last for ten seconds. An asker waits for about five seconds at most.
@@ -53,4 +53,4 @@ Measured once on December 26, 2026, before limits and cookies were added, on a f
 
 ## Not there yet
 
-DNSSEC validation, encryption to askers and servers, cookies towards other servers, filters, own zones, and asking the root servers without a forwarder. Dynamic updates, zone transfers and signed questions are refused.
+Encryption to askers and servers, cookies towards other servers, filters, and own zones. Dynamic updates, zone transfers and signed questions are refused.

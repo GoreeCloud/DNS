@@ -34,7 +34,7 @@ fn calls_at_once(c: config.Config) -> Int = share_of(CALLS, c.listen.len, 32)
 struct Service { config: config.Config, cache: cache.Cache, resting: tasks.Shared[List[Int]], limits: limits.Limits, jar: cookies.Jar }
 
 fn over_udp(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.Message]! uses net.connect, clock, random {
-    let sent = try forward.ask(m, try random.int(0, 65536), try random.bytes(32))
+    let sent = try forward.ask(m, try random.int(0, 65536), try random.bytes(32), to.checks)
     // A new port for every question, chosen by the system, is one more thing that a stranger has to guess.
     return tasks.within(ms, fn() = net.packets(net.plain(to.address, to.port), fn(p) -> Option[message.Message]! {
         try p.send(sent.packet)
@@ -55,7 +55,7 @@ fn over_udp(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.
 }
 
 fn over_tcp(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.Message]! uses net.connect, clock, random {
-    let sent = try forward.ask(m, try random.int(0, 65536), try random.bytes(32))
+    let sent = try forward.ask(m, try random.int(0, 65536), try random.bytes(32), to.checks)
     return tasks.within(ms, fn() = net.connect(net.plain(to.address, to.port), fn(c) -> Option[message.Message]! {
         try c.send((try size_of(sent.packet)) + sent.packet)
         return sent.answer(try frame(c), false)
@@ -74,7 +74,7 @@ fn one(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.Messa
         Some(a) => if a.header.truncated { try over_tcp(to, m, NEXT_TRY) } else { first }
         None => try over_tcp(to, m, NEXT_TRY)
     }
-    return match answer { Some(a) => if forward.is_useful(a) and not a.header.truncated { answer } else { Option.None }, None => answer }
+    return match answer { Some(a) => if (forward.is_useful(a) or (to.checks and forward.refused_because(a).is_some())) and not a.header.truncated { answer } else { Option.None }, None => answer }
 }
 
 // Asks the servers in their order. Those that did not answer lately come last.
@@ -89,13 +89,22 @@ fn Service.fetch(s: Service, m: message.Message) -> forward.Kept! uses net.conne
         for i in order {
             let left = end - clock_ms()
             if left < 50 { return forward.failed() }
-            let answer = one(s.config.upstreams[i], m, if left < ms { left } else { ms }) catch why {
+            // Our own validator goes the whole way from the root by itself. That takes longer, and nobody else would be faster.
+            let most = if s.config.upstreams[i].checks { PATIENCE } else { ms }
+            let answer = one(s.config.upstreams[i], m, if left < most { left } else { most }) catch why {
                 try tasks.check()
                 try s.rest(i, clock_ms() + REST)
                 continue
             }
             if resting[i] > 0 { try s.rest(i, 0) }
-            match answer { Some(a) => return forward.keep(a, m), None => {} }
+            match answer {
+                Some(a) => {
+                    // The validator has seen the answer and found it wrong. That is the end of it.
+                    match forward.refused_because(a) { Some(why) => return forward.unproven(why), None => {} }
+                    return forward.keep(a, m, s.config.upstreams[i].checks)
+                }
+                None => {}
+            }
         }
     }
     return forward.failed()

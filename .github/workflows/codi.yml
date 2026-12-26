@@ -44,3 +44,6 @@ jobs:
         env:
           CODI_CC: gcc
           CODI_CFLAGS: "-fsanitize=thread -O1 -g"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq libexpat1-dev libssl-dev
+      - run: JOBS=4 packaging/unbound/build.sh "$PWD/unbound"
+      - run: venv/bin/python tests/service/dnssec.py ./gcdns unbound/sbin/unbound unbound/sbin/unbound-checkconf

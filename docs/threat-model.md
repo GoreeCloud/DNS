@@ -36,8 +36,8 @@ First edition, 2026-12-26, for the planned service and the code that exists. It 
 | Names that mean one thing here and another elsewhere | Binary labels, strict pointers, comparison with an independent implementation | Built for messages |
 | Half an answer used as a whole one | Too long answers keep no records and are marked as cut off | Built for messages |
 | A stranger who uses the address of a device in the network | Cookies and TCP show that an address is real, and such questions are counted apart | Built. A device without cookies loses its UDP share and has to use TCP |
-| Forged answers and cache poisoning | Random ports and IDs, matching of question and address, 0x20, one question at a time for the same name, only records that belong to the question, TCP after many wrong answers. DNSSEC as well | Built for forwarding, except DNSSEC |
-| Attacks on DNSSEC itself: downgrade, KeyTrap, NSEC3 rounds | A proven validating engine, limits on keys, signatures and rounds, no trust in the AD bit of others, never AD on a changed answer | DNS-002 |
+| Forged answers and cache poisoning | Random ports and IDs, matching of question and address, 0x20, one question at a time for the same name, only records that belong to the question, TCP after many wrong answers, DNSSEC | Built. Domains without signatures have only the other protections |
+| Attacks on DNSSEC itself: downgrade, KeyTrap, NSEC3 rounds | Unbound with its own limits, no way around the check, no trust in the AD bit of others, never AD on a changed answer | Built and tested with made-up zones. The limits of Unbound were not tested here |
 | Use as an amplifier or open resolver | Only listed networks, large public ones refused at the start, short refusals, packets of at most 1232 bytes, limits for each asker, cookies | Built |
 | Too many connections or slow clients | Limits on time, connections and memory, and a share for each asker | Built. Several listed devices together can still use up all places |
 | Rebinding of public names to private addresses | Private addresses in public answers blocked, with exceptions for own zones | DNS-003 |
@@ -47,7 +47,7 @@ First edition, 2026-12-26, for the planned service and the code that exists. It 
 | Family history leaks | No history, no names or askers in what the program prints, no asker data to other servers. Later, choices about keeping | Built for forwarding. DNS-004 for the rest |
 | Takeover of management | Separate listener, Identity, roles, audit, no sign-up | DNS-004, DNS-006 |
 | Zone data or updates by strangers | TSIG and address rules for transfers and updates | DNS-005 |
-| Other servers see every question | Several servers, and later encryption or asking the root servers | Not built. Forwarding without encryption can be read on the way |
+| Other servers see every question | With Unbound behind it, no provider is asked, and every server learns only its part of a name. Encryption later | Built. Everybody on the way can still read the questions |
 | Loss of a node, storage or sign-in | Two independent nodes, last good policy, tested restore | DNS-009 |
 | A changed dependency or build | Exact pins with checksums, few dependencies, secret scan, signed builds | Pins built for CI. The rest in DNS-010 |
 
