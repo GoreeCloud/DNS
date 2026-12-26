@@ -16,3 +16,7 @@ jobs:
       - run: rustup toolchain install 1.99.1 --profile minimal
       - run: cargo +1.99.1 build --release --locked --manifest-path .codi-compiler/Cargo.toml
       - run: .codi-compiler/target/release/codi test src/dns/question.codi
+      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi --check
+      - run: .codi-compiler/target/release/codi test src/dns/fixture.codi
+        env:
+          CODI_CFLAGS: "-D_GNU_SOURCE -Werror=implicit-function-declaration" # Codi issue #44; remove after verified upstream fix

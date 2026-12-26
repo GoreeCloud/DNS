@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+// Isolated synthetic fixture, not a general DNS server or production resolver.
+use question
+use std.net
+use std.tasks
+
+fn u16(n: Int) -> Text! {
+    if n < 0 or n > 65535 { fail "16-bit field out of range" }
+    return Text.from_bytes([n / 256, n % 256])
+}
+
+fn read16(b: Text, i: Int) -> Int = b.byte(i) * 256 + b.byte(i + 1)
+
+fn encode_name(labels: List[Text]) -> Text! {
+    var out = ""
+    for label in labels {
+        if label.len < 1 or label.len > 63 or out.len + label.len + 2 > 255 { fail "invalid name length" }
+        out += (try Text.from_bytes([label.len])) + label
+    }
+    return out + (try Text.from_bytes([0]))
+}
+
+// Fold only ASCII letters, preserving arbitrary binary octets and label boundaries.
+fn fold_label(label: Text) -> Text! {
+    var bytes: List[Int] = []
+    for i in 0..label.len {
+        let b = label.byte(i)
+        bytes.push(if b >= 65 and b <= 90 { b + 32 } else { b })
+    }
+    return Text.from_bytes(bytes)
+}
+
+pub fn equal_name(a: List[Text], b: List[Text]) -> Bool! {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if (try fold_label(a[i])) != (try fold_label(b[i])) { return false }
+    }
+    return true
+}
+
+// Exactly one fixture A record. Other queries are refused, not invented NXDOMAINs.
+// Never set AA, RA or AD: this is neither an authority nor a recursive validator.
+pub fn answer(packet: Text) -> Text! {
+    let q = try question.parse_question(packet)
+    let hit = q.qtype == 1 and (try equal_name(q.labels, ["fixture", "example"]))
+    let flags = 0x8000 | (if q.recursion_desired { 0x0100 } else { 0 }) | (if q.checking_disabled { 0x0010 } else { 0 }) | (if hit { 0 } else { 5 })
+    let name = try encode_name(q.labels)
+    var response = (try u16(q.id)) + (try u16(flags)) + (try u16(1)) + (try u16(if hit { 1 } else { 0 })) + (try u16(0)) + (try u16(0))
+    response += name + (try u16(q.qtype)) + (try u16(q.qclass))
+    if hit {
+        // Pointer to the verified question name at offset 12; TTL zero, TEST-NET-1.
+        response += try Text.from_bytes([192, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, 1])
+    }
+    return response
+}
+
+pub fn frame(packet: Text) -> Text! {
+    if packet.len < 17 or packet.len > 512 { fail "unsupported fixture frame size" }
+    return (try u16(packet.len)) + packet
+}
+
+pub fn read_frame(c: net.Connection) -> Text! {
+    let header = try c.read_exactly(2)
+    let size = read16(header, 0)
+    if size < 17 or size > 512 { fail "unsupported fixture frame size" }
+    return c.read_exactly(size)
+}
+
+pub fn serve_one(c: net.Connection) -> ! {
+    let request = try read_frame(c)
+    let response = try answer(request)
+    try c.send(try frame(response))
+}
+
+// Only a transient loopback listener on an OS-assigned port, with finite time budget.
+fn exchange(request: Text) -> Text! uses net, clock {
+    return tasks.within(3000, fn() -> Text! {
+        let both = try net.listen(net.on(0), fn(l) = tasks.both(fn() -> Bool! {
+            try l.accept(fn(c) -> Bool! { try serve_one(c); return true })
+            return true
+            }, fn() -> Text! {
+                return net.connect(net.plain("127.0.0.1", l.port), fn(c) -> Text! {
+                    // Deliberately send prefix and body separately to exercise stream framing.
+                    try c.send(request.slice(0, 1))
+                    try c.send(request.slice(1, request.len))
+                    try c.finish()
+                    return read_frame(c)
+                })
+        }))
+        return both.second
+    })
+}
+
+fn request(name: List[Text], typ: Int, flags: Int) -> Text! {
+    return (try u16(0x1234)) + (try u16(flags)) + (try Text.from_bytes([0, 1, 0, 0, 0, 0, 0, 0])) + (try encode_name(name)) + (try u16(typ)) + (try u16(1))
+}
+
+test "synthetic A answer has exact wire fields and no asserted trust" {
+    let p = try request(["FiXtUrE", "EXAMPLE"], 1, 0x0130)
+    let r = try answer(p)
+    expect read16(r, 0) == 0x1234 and read16(r, 2) == 0x8110
+    expect read16(r, 4) == 1 and read16(r, 6) == 1 and read16(r, 8) == 0 and read16(r, 10) == 0
+    expect r.slice(12, p.len) == p.slice(12, p.len)
+    expect r.slice(p.len, r.len) == (try Text.from_bytes([192, 12, 0, 1, 0, 1, 0, 0, 0, 0, 0, 4, 192, 0, 2, 1]))
+}
+
+test "unknown name wrong type and embedded dot are refused" {
+    for labels in [["other", "example"], ["fixture.example"], ["prefix", "fixture", "example"]] {
+        let p = try request(labels, 1, 0)
+        let r = try answer(p)
+        expect read16(r, 2) == 0x8005 and read16(r, 6) == 0 and r.len == p.len
+    }
+    let p = try request(["fixture", "example"], 28, 0x0100)
+    expect read16(try answer(p), 2) == 0x8105
+}
+
+test "binary label comparison is ASCII only" {
+    let a = try Text.from_bytes([65, 255, 46, 0])
+    let b = try Text.from_bytes([97, 255, 46, 0])
+    expect (try equal_name([a], [b]))
+    expect not (try equal_name(["a.b"], ["a", "b"]))
+    expect not (try equal_name([a], ["a"]))
+}
+
+test "TCP fixture round trip over ephemeral loopback" uses net, clock {
+    let p = try request(["fixture", "example"], 1, 0x0100)
+    expect (try exchange(try frame(p))) == (try answer(p))
+}
+
+test "TCP refuses unknown name over ephemeral loopback" uses net, clock {
+    let p = try request(["other", "example"], 1, 0)
+    let r = try exchange(try frame(p))
+    expect read16(r, 2) == 0x8005 and read16(r, 6) == 0
+}
+
+test "TCP rejects oversize frame without waiting for body" uses net, clock {
+    let r = exchange(try Text.from_bytes([2, 1])) catch why { expect why == "unsupported fixture frame size"; return }
+    fail "oversize frame was accepted"
+}
+
+test "TCP rejects undersize frame and malformed question" uses net, clock {
+    let r = exchange(try Text.from_bytes([0, 16])) catch why {
+        expect why == "unsupported fixture frame size"
+        let bad = try Text.from_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+        let other = exchange(try frame(bad)) catch err { expect err == "unsupported section counts"; return }
+        fail "malformed question was accepted"
+    }
+    fail "undersize frame was accepted"
+}
+
+test "TCP rejects truncated payload after client closes its send side" uses net, clock {
+    let r = exchange(try Text.from_bytes([0, 29, 1, 2, 3, 4, 5])) catch why {
+        expect why == "the connection ended after 5 of 29 bytes"
+        return
+    }
+    fail "truncated payload was accepted"
+}
