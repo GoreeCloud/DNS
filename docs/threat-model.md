@@ -35,17 +35,18 @@ First edition, 2026-12-26, for the planned service and the code that exists. It 
 | Small packets that cause much work, such as pointer chains (CVE-2026-114605 in another library) | One work limit for each message | Built for messages |
 | Names that mean one thing here and another elsewhere | Binary labels, strict pointers, comparison with an independent implementation | Built for messages |
 | Half an answer used as a whole one | Too long answers keep no records and are marked as cut off | Built for messages |
-| Forged answers and cache poisoning | Random ports and IDs, matching of question and address, 0x20 where servers allow it, only in-zone records cached, DNSSEC | DNS-002 |
+| Forged answers and cache poisoning | Random ports and IDs, matching of question and address, 0x20, one question at a time for the same name, only records that belong to the question, TCP after many wrong answers. DNSSEC as well | Built for forwarding, except DNSSEC |
 | Attacks on DNSSEC itself: downgrade, KeyTrap, NSEC3 rounds | A proven validating engine, limits on keys, signatures and rounds, no trust in the AD bit of others, never AD on a changed answer | DNS-002 |
-| Use as an amplifier or open resolver | Recursion only for listed networks, refused by default, rate limits, EDNS size of 1232, cookies | DNS-002 |
-| Too many connections or slow clients | Limits on time, connections and memory | Built for one exchange in the TCP fixture. DNS-002 for the service |
+| Use as an amplifier or open resolver | Only listed networks, large public ones refused at the start, short refusals, packets of at most 1232 bytes. Limits for each asker and cookies as well | Built, except limits for each asker and cookies |
+| Too many connections or slow clients | Limits on time, connections and memory | Built. One listed device can still use up all places |
 | Rebinding of public names to private addresses | Private addresses in public answers blocked, with exceptions for own zones | DNS-003 |
 | Aliases that hide blocked names | Rules apply to every name in the chain | DNS-003 |
 | Lists that attack the fetcher or block everything | Fixed fetch rules without private addresses, size limits, a check before use, the last good policy kept | DNS-003 |
 | Someone on the path reads or changes questions | DoT, DoH and later DoQ with verified certificates and no silent return to plain DNS | DNS-003 |
-| Family history leaks | No history by default, short keeping, no names in logs or support files | DNS-004 |
+| Family history leaks | No history, no names or askers in what the program prints, no asker data to other servers. Later, choices about keeping | Built for forwarding. DNS-004 for the rest |
 | Takeover of management | Separate listener, Identity, roles, audit, no sign-up | DNS-004, DNS-006 |
 | Zone data or updates by strangers | TSIG and address rules for transfers and updates | DNS-005 |
+| Other servers see every question | Several servers, and later encryption or asking the root servers | Not built. Forwarding without encryption can be read on the way |
 | Loss of a node, storage or sign-in | Two independent nodes, last good policy, tested restore | DNS-009 |
 | A changed dependency or build | Exact pins with checksums, few dependencies, secret scan, signed builds | Pins built for CI. The rest in DNS-010 |
 

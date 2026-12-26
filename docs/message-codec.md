@@ -46,4 +46,4 @@ The comparison leaves out dynamic updates (RFC 2136), TSIG, and the obsolete typ
 
 ## Not there yet
 
-UDP ([Codi issue 43](https://github.com/GoreeCloud/codi/issues/43)), a resolver, a cache, DNSSEC validation, checking TSIG signatures, and types with fields of their own for each record. The older `question.codi` stays the reader of the TCP fixture until that is moved over.
+DNSSEC validation, checking TSIG signatures, and types with fields of their own for each record. The older `question.codi` stays the reader of the TCP fixture until that is moved over.

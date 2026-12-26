@@ -1,3 +1,5 @@
 /compare
 /venv/
 __pycache__/
+/gcdns
+/gcdns-thread

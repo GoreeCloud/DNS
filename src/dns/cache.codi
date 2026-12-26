@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: Apache-2.0
+// Answers that are used again until their time is over. Only in memory, never written down, and gone when the program ends.
+// It has 64 parts, because a change copies the part that it is in, and so that tasks seldom wait for each other.
+use forward
+use std.random
+use std.tasks
+
+const PARTS = 64
+
+struct Place { what: forward.Kept, since: Int }
+// `busy`: questions that somebody is asking for right now, until when, and a number that says who.
+struct Claim { until: Int, who: Int }
+struct Part { kept: Map[Text, Place], busy: Map[Text, Claim] }
+pub struct Cache { parts: List[tasks.Shared[Part]], most: Int, seed: Int }
+pub struct Found { pub what: forward.Kept, pub age: Int }
+
+// `most` answers in all, a few less if they are spread unevenly. With 0, nothing is kept.
+pub fn open[T](most: Int, work: fn(Cache) -> T!) -> T! uses random {
+    return parts([], most / PARTS, try random.int(1, 1 << 40), work)
+}
+fn parts[T](have: List[tasks.Shared[Part]], most: Int, seed: Int, work: fn(Cache) -> T!) -> T! {
+    if have.len == PARTS { return work(Cache { parts: have, most: most, seed: seed }) }
+    return tasks.share(Part { kept: Map.new(), busy: Map.new() }, fn(p) -> T! {
+        var more = have
+        more.push(p)
+        return parts(more, most, seed, work)
+    })
+}
+
+// The part depends on a number that nobody outside knows, so it is hard to choose names that all end up in the same one.
+fn Cache.part(c: Cache, key: Text) -> tasks.Shared[Part] {
+    var n = c.seed
+    for i in 0..key.len { n = wrap_mul(n ^ key.byte(i), 1099511628211) }
+    // The last letters have only reached the lower half so far. This spreads them over the whole number.
+    for i in 0..2 { n = wrap_mul(n ^ (n >> 32 & 0xffffffff), 0x1e3779b97f4a7c15) }
+    return c.parts[(n >> 40 & 0x7fffff) % PARTS]
+}
+
+pub fn Cache.find(c: Cache, key: Text, now: Int) -> Option[Found]! {
+    match (try c.part(key).get()).kept.get(key) {
+        Some(p) => {
+            let age = (now - p.since) / 1000
+            return if age < p.what.ttl { Option.Some(Found { what: p.what, age: age }) } else { Option.None }
+        }
+        None => return Option.None
+    }
+}
+
+pub fn Cache.keep(c: Cache, key: Text, what: forward.Kept, now: Int) -> ! {
+    if c.most == 0 or what.ttl == 0 { return }
+    let done = try c.part(key).change(fn(old) -> Part! {
+        var new = old
+        let was = new.kept.remove(key)
+        // The oldest one has to go, so a flood of new names costs no more memory than a quiet day.
+        if new.kept.len() >= c.most { let gone = new.kept.remove(new.kept.keys()[0]) }
+        new.kept.set(key, Place { what: what, since: now })
+        return new
+    })
+}
+
+// Whether this task is the one that should ask. The others wait for its answer. Without this, a stranger could make the resolver ask
+// the same question a hundred times at once, and would have a hundred chances to guess one of the answers.
+pub fn Cache.claim(c: Cache, key: Text, now: Int, until: Int) -> Bool! uses random {
+    let me = try random.int(1, 1 << 60)
+    let after = try c.part(key).change(fn(old) -> Part! {
+        match old.busy.get(key) {
+            Some(b) => { if b.until > now { return old } }
+            None => {}
+        }
+        var new = old
+        new.busy.set(key, Claim { until: until, who: me })
+        return new
+    })
+    return after.busy.get(key).map(fn(b) = b.who).otherwise(0) == me
+}
+pub fn Cache.release(c: Cache, key: Text) -> ! {
+    let done = try c.part(key).change(fn(old) -> Part! {
+        var new = old
+        let was = new.busy.remove(key)
+        return new
+    })
+}
+
+test "answers are kept until their time is over" uses random {
+    let gone = try open(640, fn(c) -> Bool! {
+        try c.keep("a", forward.failed(), 1000)
+        expect (try c.find("a", 1000)).is_some() and (try c.find("a", 2999)).map(fn(f) = f.age).otherwise(9) == 1
+        expect not (try c.find("a", 3000)).is_some() and not (try c.find("b", 1000)).is_some()
+        return true
+    })
+}
+test "there are never more than allowed, and the newest stay" uses random {
+    let done = try open(128, fn(c) -> Bool! {
+        for i in 0..2000 { try c.keep("name {i}", forward.failed(), 0) }
+        var all = 0
+        for p in c.parts {
+            let n = (try p.get()).kept.len()
+            expect n <= 2
+            all += n
+        }
+        expect all > 120 and (try c.find("name 1999", 0)).is_some()
+        return true
+    })
+}
+test "without room nothing is kept" uses random {
+    let done = try open(0, fn(c) -> Bool! {
+        try c.keep("a", forward.failed(), 0)
+        expect not (try c.find("a", 0)).is_some()
+        return true
+    })
+}
+test "only one asks at a time" uses random {
+    let done = try open(64, fn(c) -> Bool! {
+        let won = try tasks.map([1, 2, 3, 4, 5, 6, 7, 8], fn(i) = c.claim("a", 0, 100))
+        expect won.filter(fn(w) = w).len == 1
+        expect try c.claim("b", 0, 100)
+        expect not (try c.claim("a", 99, 200))
+        // One that never came back does not block the others for good.
+        expect try c.claim("a", 100, 200)
+        try c.release("a")
+        expect try c.claim("a", 101, 200)
+        return true
+    })
+}

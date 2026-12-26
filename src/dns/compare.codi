@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Test tool, not a DNS server: reads one packet per line as hex and prints what the message reader made of it,
-// so that tests/conformance/compare.py can hold it against another implementation.
+// so that tests/conformance/compare.py can hold it against another implementation. A line such as `in 10.0.0.0/8 10.1.2.3` asks
+// whether an address belongs to a network, for tests/conformance/addresses.py.
+use address
 use message
 
 const DIGITS = "0123456789abcdef"
@@ -52,6 +54,10 @@ fn show(m: message.Message) -> Text! {
 }
 
 fn line(t: Text) -> Text! {
+    if t.starts_with("in ") {
+        let parts = t.split(" ")
+        return if (try address.network(parts[1])).has(try address.parse(parts[2])) { "yes" } else { "no" }
+    }
     let m = try message.parse(try from_hex(t))
     return "ok {try show(m)} | W {to_hex(try message.encode(m, 65535))}"
 }

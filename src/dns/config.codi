@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: Apache-2.0
+// What the service is told to do, from a JSON file. Everything that is not understood is an error, so that a slip of the pen never
+// makes the resolver do less, or allow more, than its owner thinks.
+use address
+use std.json
+
+pub struct Upstream { pub address: Text, pub port: Int }
+pub struct Config { pub listen: List[Text], pub port: Int, pub allow: List[address.Network], pub upstreams: List[Upstream], pub cache: Int }
+
+fn only(fields: List[json.Field], known: List[Text], what: Text) -> ! {
+    var seen: Set[Text] = Set.new()
+    for f in fields {
+        if not known.contains(f.name) { fail "{what} has no setting {json.quoted(f.name)}" }
+        if not seen.add(f.name) { fail "{what} has {json.quoted(f.name)} twice" }
+    }
+}
+fn fields(j: json.Json, what: Text) -> List[json.Field]! = match j { Object(f) => f, _ => fail "{what} has to be an object" }
+fn list(j: json.Json, name: Text, most: Int) -> List[json.Json]! {
+    let l = match try j.get(name).or_fail("`{name}` is missing") { List(l) => l, _ => fail "`{name}` has to be a list" }
+    if l.len < 1 or l.len > most { fail "`{name}` needs 1 to {most} entries" }
+    return l
+}
+fn written(j: json.Json, name: Text) -> Text! = match j { Text(t) => t, _ => fail "`{name}` has to be text" }
+fn number(j: json.Json, name: Text, least: Int, most: Int, usual: Int) -> Int! {
+    let n = match j.get(name) { Some(v) => match v { Number(n) => n, _ => fail "`{name}` has to be a whole number" }, None => usual }
+    if n < least or n > most { fail "`{name}` has to be {least} to {most}" }
+    return n
+}
+
+pub fn read(source: Text) -> Config! {
+    let j = try json.parse(source)
+    try only(try fields(j, "the file"), ["listen", "port", "allow", "upstreams", "cache"], "the file")
+    let port = try number(j, "port", 1, 65535, 53)
+    var listen: List[Text] = []
+    for l in try list(j, "listen", 8) {
+        let t = try written(l, "listen")
+        let a = address.parse(t) catch why { fail "`listen`: {json.quoted(t)} is not an address" }
+        if listen.contains(t) { fail "`listen` has {json.quoted(t)} twice" }
+        listen.push(t)
+    }
+    var allow: List[address.Network] = []
+    for l in try list(j, "allow", 100) {
+        let t = try written(l, "allow")
+        let n = address.network(t) catch why { fail "`allow`: {json.quoted(t)} is not a network: {why}" }
+        // A resolver for everybody is used to flood others.
+        if not (try n.is_modest()) { fail "`allow`: {json.quoted(t)} is open to strangers. Use networks at home, or public ones of at most /24 or /48" }
+        allow.push(n)
+    }
+    var upstreams: List[Upstream] = []
+    for l in try list(j, "upstreams", 8) {
+        try only(try fields(l, "an upstream"), ["address", "port"], "an upstream")
+        let t = try written(try l.get("address").or_fail("an upstream needs an `address`"), "address")
+        let a = address.parse(t) catch why { fail "`upstreams`: {json.quoted(t)} is not an address. A name would have to be looked up first" }
+        let u = Upstream { address: t, port: try number(l, "port", 1, 65535, 53) }
+        let everywhere = listen.contains("0.0.0.0") or listen.contains("::")
+        let home = (try address.network("127.0.0.0/8")).has(a) or (try address.network("::1")).has(a)
+        for own in listen { if u.port == port and ((try address.network(own)).has(a) or (everywhere and home)) { fail "`upstreams`: {json.quoted(t)} is this resolver itself" } }
+        upstreams.push(u)
+    }
+    return Config { listen: listen, port: port, allow: allow, upstreams: upstreams, cache: try number(j, "cache", 0, 1000000, 8192) }
+}
+
+const GOOD = "\{\"listen\": [\"127.0.0.1\", \"::1\"], \"port\": 5300, \"allow\": [\"127.0.0.0/8\"], \"upstreams\": [\{\"address\": \"192.0.2.1\"}, \{\"address\": \"2001:db8::1\", \"port\": 5353}]}"
+fn why(source: Text) -> Text {
+    let c = read(source) catch reason { return reason }
+    return "accepted"
+}
+fn other(from: Text, to: Text) -> Text = why(GOOD.split(from).join(to))
+
+test "a good file" {
+    let c = try read(GOOD)
+    expect c.listen == ["127.0.0.1", "::1"] and c.port == 5300 and c.allow.len == 1 and c.cache == 8192
+    expect c.upstreams == [Upstream { address: "192.0.2.1", port: 53 }, Upstream { address: "2001:db8::1", port: 5353 }]
+}
+test "what is unclear or dangerous is refused" {
+    expect other("127.0.0.0/8", "0.0.0.0/0").contains("open to strangers") and other("127.0.0.0/8", "::/0").contains("open to strangers")
+    expect other("\"port\": 5300", "\"prot\": 5300").contains("has no setting") and other("\"port\": 5300", "\"port\": 70000") == "`port` has to be 1 to 65535"
+    expect other("\"port\": 5300", "\"port\": \"53\"") == "`port` has to be a whole number"
+    expect other("\"port\": 5300", "\"port\": 5300, \"port\": 1").contains("twice")
+    expect other("192.0.2.1", "dns.example").contains("not an address") and other("\"127.0.0.0/8\"", "") == "`allow` needs 1 to 100 entries"
+    expect other("\"192.0.2.1\"", "\"127.0.0.1\", \"port\": 5300").contains("this resolver itself")
+    expect other("\"127.0.0.1\"", "\"0.0.0.0\"") == "accepted"
+    expect why("[]").contains("has to be an object") and why("") != "accepted" and why("\{}") == "`listen` is missing"
+}

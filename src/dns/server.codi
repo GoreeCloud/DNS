@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: Apache-2.0
+// A forwarding resolver for a home: takes questions over UDP and TCP from the networks that its owner lists, asks other
+// servers, and remembers answers in memory. It writes no names and no addresses of askers anywhere.
+//
+//   gcdns check <file>    says whether a configuration is good
+//   gcdns serve <file>    runs until it is asked to stop
+use address
+use cache
+use config
+use forward
+use message
+use std.files
+use std.net
+use std.random
+use std.tasks
+
+// Times in thousandths of a second. An asker usually gives up after five seconds.
+const PATIENCE = 5000
+const FIRST_TRY = 800
+const NEXT_TRY = 1500
+const REST = 10000
+
+// `resting`: until when each server is left alone, because it did not answer.
+struct Service { config: config.Config, cache: cache.Cache, resting: tasks.Shared[List[Int]] }
+
+fn over_udp(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.Message]! uses net.connect, clock, random {
+    let sent = try forward.ask(m, try random.int(0, 65536), try random.bytes(32))
+    // A new port for every question, chosen by the system, is one more thing that a stranger has to guess.
+    return tasks.within(ms, fn() = net.packets(net.plain(to.address, to.port), fn(p) -> Option[message.Message]! {
+        try p.send(sent.packet)
+        // What does not fit is left out, and the right answer may still come. After too many of those, somebody is guessing, and
+        // the question is asked over TCP.
+        for i in 0..20 {
+            let got = p.receive(4096) catch why {
+                if why.contains("longer than") { continue }
+                // It is there, but says nothing that fits. A few servers change the capital letters, and TCP does without those.
+                if i > 0 { return Option.None }
+                fail why
+            }
+            let answer = try sent.answer(got, true)
+            if answer.is_some() { return answer }
+        }
+        return Option.None
+    }))
+}
+
+fn over_tcp(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.Message]! uses net.connect, clock, random {
+    let sent = try forward.ask(m, try random.int(0, 65536), try random.bytes(32))
+    return tasks.within(ms, fn() = net.connect(net.plain(to.address, to.port), fn(c) -> Option[message.Message]! {
+        try c.send((try size_of(sent.packet)) + sent.packet)
+        return sent.answer(try frame(c), false)
+    }))
+}
+fn size_of(packet: Text) -> Text! = Text.from_bytes([packet.len / 256, packet.len % 256])
+fn frame(c: net.Connection) -> Text! {
+    let head = try c.read_exactly(2)
+    return c.read_exactly(head.byte(0) * 256 + head.byte(1))
+}
+
+// Asks one server. None if it has nothing useful to say.
+fn one(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.Message]! uses net.connect, clock, random {
+    let first = try over_udp(to, m, ms)
+    let answer = match first {
+        Some(a) => if a.header.truncated { try over_tcp(to, m, NEXT_TRY) } else { first }
+        None => try over_tcp(to, m, NEXT_TRY)
+    }
+    return match answer { Some(a) => if forward.is_useful(a) and not a.header.truncated { answer } else { Option.None }, None => answer }
+}
+
+// Asks the servers in their order. Those that did not answer lately come last.
+fn Service.fetch(s: Service, m: message.Message) -> forward.Kept! uses net.connect, clock, random {
+    let end = clock_ms() + PATIENCE - 500
+    for ms in [FIRST_TRY, NEXT_TRY] {
+        let resting = try s.resting.get()
+        let now = clock_ms()
+        var order: List[Int] = []
+        for i in 0..resting.len { if resting[i] <= now { order.push(i) } }
+        for i in 0..resting.len { if resting[i] > now { order.push(i) } }
+        for i in order {
+            let left = end - clock_ms()
+            if left < 50 { return forward.failed() }
+            let answer = one(s.config.upstreams[i], m, if left < ms { left } else { ms }) catch why {
+                try tasks.check()
+                try s.rest(i, clock_ms() + REST)
+                continue
+            }
+            if resting[i] > 0 { try s.rest(i, 0) }
+            match answer { Some(a) => return forward.keep(a, m), None => {} }
+        }
+    }
+    return forward.failed()
+}
+fn Service.rest(s: Service, i: Int, until: Int) -> ! {
+    let done = try s.resting.change(fn(old) -> List[Int]! {
+        var new = old
+        new[i] = until
+        return new
+    })
+}
+
+// The answer may have come between the last look and the claim, so this looks once more before it asks.
+fn Service.fetch_once(s: Service, key: Text, m: message.Message) -> forward.Kept! uses net.connect, clock, random {
+    match try s.cache.find(key, clock_ms()) {
+        Some(f) => if f.age == 0 { return f.what }
+        None => {}
+    }
+    let kept = try s.fetch(m)
+    try s.cache.keep(key, kept, clock_ms())
+    return kept
+}
+
+fn Service.solve(s: Service, m: message.Message, tcp: Bool) -> Text! uses net.connect, clock, random {
+    let key = try forward.key(m)
+    let end = clock_ms() + PATIENCE
+    while true {
+        let now = clock_ms()
+        match try s.cache.find(key, now) { Some(f) => return forward.respond(m, f.what, f.age, tcp), None => {} }
+        if now >= end { return forward.failure(m, forward.SERVER_FAILURE) }
+        if try s.cache.claim(key, now, end + 1000) { break }
+        try tasks.sleep(5)
+    }
+    let kept = s.fetch_once(key, m) catch why {
+        try s.cache.release(key)
+        fail why
+    }
+    try s.cache.release(key)
+    return forward.respond(m, kept, 0, tcp)
+}
+
+fn Service.answer(s: Service, packet: Text, from: Text, tcp: Bool) -> Option[Text]! uses net.connect, clock, random {
+    let known = address.any_has(s.config.allow, try address.parse(from))
+    match try forward.read(packet) {
+        Drop => return Option.None
+        // Strangers get a short no to a whole question, and nothing to anything else.
+        Say(t) => return if known { Option.Some(t) } else { Option.None }
+        Question(m) => return Option.Some(if known { try s.solve(m, tcp) } else { try forward.failure(m, forward.REFUSED) })
+    }
+}
+
+// One connection may ask several questions, one after another.
+fn Service.talk(s: Service, c: net.Connection) -> ! uses net.connect, clock, random {
+    let from = c.address()
+    if not address.any_has(s.config.allow, try address.parse(from)) { return }
+    for i in 0..1000 {
+        // Whoever is silent for too long, or goes away, has said enough. That is no trouble.
+        let packet = tasks.within(10000, fn() -> Text! = if c.next() { try frame(c) } else { "" }) catch why { return }
+        match try s.answer(packet, from, true) { Some(t) => try c.send((try size_of(t)) + t), None => return }
+    }
+}
+
+fn place(at: Text, port: Int, at_once: Int, limit: Int) -> net.Server {
+    var how = net.on(port)
+    how.address = at
+    how.at_once = at_once
+    how.limit = limit
+    // Plain DNS has no encryption. The configuration says who may ask.
+    how.plain = true
+    return how
+}
+
+// Opens every place first, so that either all of them work or the program ends with a clear message.
+fn open(c: config.Config, i: Int, packets: List[net.PacketListener], calls: List[net.Listener], work: fn(List[net.PacketListener], List[net.Listener]) -> !) -> ! uses net.listen {
+    if i == c.listen.len { return work(packets, calls) }
+    let udp = 160 / c.listen.len
+    let tcp = 64 / c.listen.len
+    try net.listen_packets(place(c.listen[i], c.port, if udp > 64 { 64 } else { udp }, PATIENCE + 1000), fn(p) = net.listen(place(c.listen[i], c.port, if tcp > 32 { 32 } else { tcp }, 300000), fn(l) -> ! {
+        var more = packets
+        more.push(p)
+        var others = calls
+        others.push(l)
+        try open(c, i + 1, more, others, work)
+    }))
+}
+
+fn told(why: Text) uses io { print_error("trouble: {why}") }
+
+fn serve(c: config.Config) -> ! uses io, net, clock, random {
+    var none: List[Int] = []
+    for u in c.upstreams { none.push(0) }
+    try cache.open(c.cache, fn(k) = tasks.share(none, fn(resting) -> ! {
+        let s = Service { config: c, cache: k, resting: resting }
+        try open(c, 0, [], [], fn(packets, calls) -> ! {
+            print("ready: {c.listen.len} address(es), port {c.port}")
+            var ways: List[Int] = []
+            for i in 0..packets.len * 2 { ways.push(i) }
+            try tasks.map_at_most(ways.len, ways, fn(w) -> Bool! {
+                if w % 2 == 0 { try packets[w / 2].serve(4096, fn(p) = s.answer(p.data, p.address, false), told) } else { try calls[w / 2].serve(fn(l) = s.talk(l), told) }
+                return true
+            })
+        })
+    }))
+    print("stopped")
+}
+
+fn main() -> ! uses io, fs.read, net, clock, random, env {
+    let a = args()
+    if a.len != 2 or not ["check", "serve"].contains(a[0]) { fail "use it as: gcdns check <file>, or gcdns serve <file>" }
+    let c = config.read((try files.read_target(a[1], 1000000)).data) catch why { fail "{a[1]}: {why}" }
+    if a[0] == "check" { return print("{a[1]} is good: {c.listen.len} address(es), {c.allow.len} network(s), {c.upstreams.len} server(s)") }
+    try serve(c)
+}

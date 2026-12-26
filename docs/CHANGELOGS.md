@@ -2,6 +2,11 @@
 
 Nothing has been released. The [product changelog](../CHANGELOG.md) covers the plan, this page covers the code.
 
+## 2026-12-26: forwarding
+
+- Added a first [forwarding resolver](forwarding.md) over UDP and TCP, with a cache in memory. It is a development version.
+- Added an end-to-end test with made-up servers, and a comparison of the rule for who may ask.
+
 ## 2026-12-26: whole DNS messages
 
 - Added a reader and writer for whole DNS messages in Codi: all sections, compressed names and EDNS. See [message codec](message-codec.md).
