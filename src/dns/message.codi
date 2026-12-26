@@ -1,0 +1,631 @@
+// SPDX-License-Identifier: Apache-2.0
+// Reads and writes whole DNS messages: every section, compressed names and EDNS.
+// Pure functions on bytes. No network, files, clock or cryptography, and no trust decisions.
+//
+// A packet is hostile input. Codi ends the program at a position outside a text, so every read is checked first
+// and a bad packet becomes an error that the caller can handle.
+
+// A name is its labels, without the root. Labels may hold any bytes, also dots.
+pub struct Header {
+    pub id: Int
+    pub response: Bool
+    pub opcode: Int
+    pub authoritative: Bool
+    pub truncated: Bool
+    pub recursion_desired: Bool
+    pub recursion_available: Bool
+    pub authentic_data: Bool
+    pub checking_disabled: Bool
+    pub rcode: Int
+}
+pub struct Query { pub name: List[Text], pub qtype: Int, pub qclass: Int }
+// `data` never holds compressed names, so it means the same outside its message.
+pub struct Record { pub name: List[Text], pub rtype: Int, pub rclass: Int, pub ttl: Int, pub data: Text }
+pub struct EdnsOption { pub code: Int, pub data: Text }
+pub struct Edns { pub udp_size: Int, pub extended_rcode: Int, pub version: Int, pub dnssec_ok: Bool, pub options: List[EdnsOption] }
+pub struct Message {
+    pub header: Header
+    pub queries: List[Query]
+    pub answers: List[Record]
+    pub authority: List[Record]
+    pub additional: List[Record]
+    pub edns: Edns?
+}
+
+const HEADER_SIZE = 12
+const MAX_MESSAGE = 65535
+const MAX_NAME = 255
+// Labels and pointers that one message may make the reader follow. Full transfer messages of long reverse names
+// stay below it, and a packet full of pointers cannot turn into much more work than its size.
+const MAX_STEPS = 524288
+
+const CLASS_IN = 1
+const TYPE_OPT = 41
+const TYPE_TSIG = 250
+const OPCODE_UPDATE = 5
+
+struct Reader { packet: Text, at: Int, steps: Int }
+
+fn Reader.need(r: Reader, count: Int, end: Int) -> ! {
+    if count < 0 or r.at + count > end { fail "message ends too early" }
+}
+
+fn Reader.u8(var r: Reader, end: Int) -> Int! {
+    try r.need(1, end)
+    r.at += 1
+    return r.packet.byte(r.at - 1)
+}
+
+fn Reader.u16(var r: Reader, end: Int) -> Int! {
+    try r.need(2, end)
+    r.at += 2
+    return r.packet.byte(r.at - 2) * 256 + r.packet.byte(r.at - 1)
+}
+
+fn Reader.take(var r: Reader, count: Int, end: Int) -> Text! {
+    try r.need(count, end)
+    r.at += count
+    return r.packet.slice(r.at - count, r.at)
+}
+
+// Every pointer has to lead further back than the one before it, so a name always ends. What it leads to has to
+// lie wholly before the place that points to it: an earlier name (RFC 1035 section 4.1.4), never later bytes.
+fn Reader.name(var r: Reader, end: Int, compressed: Bool) -> List[Text]! {
+    var labels: List[Text] = []
+    var size = 1
+    var at = r.at
+    var limit = end
+    var lowest = r.at
+    var jumped = false
+    var ends = "name ends too early"
+    while true {
+        if at >= limit { fail ends }
+        r.steps += 1
+        if r.steps > MAX_STEPS { fail "message names need too much work" }
+        let b = r.packet.byte(at)
+        if b == 0 {
+            if not jumped { r.at = at + 1 }
+            return labels
+        }
+        if b >= 192 {
+            if not compressed { fail "compressed name where none is allowed" }
+            if at + 1 >= limit { fail ends }
+            let to = (b - 192) * 256 + r.packet.byte(at + 1)
+            if to < HEADER_SIZE { fail "compression pointer into the header" }
+            if to >= lowest { fail "compression pointer does not lead back" }
+            if not jumped { r.at = at + 2 }
+            jumped = true
+            ends = "compressed name is not an earlier name"
+            limit = lowest
+            lowest = to
+            at = to
+            continue
+        }
+        if b >= 64 { fail "unsupported label type" }
+        if at + 1 + b > limit { fail ends }
+        size += b + 1
+        if size > MAX_NAME { fail "name is longer than 255 bytes" }
+        labels.push(r.packet.slice(at + 1, at + 1 + b))
+        at += b + 1
+    }
+}
+
+fn Reader.name_wire(var r: Reader, end: Int) -> Text! = name_wire(try r.name(end, true))
+
+// A length byte and that many bytes, as in TXT.
+fn Reader.string(var r: Reader, end: Int) -> Text! {
+    let start = r.at
+    let size = try r.u8(end)
+    let body = try r.take(size, end)
+    return r.packet.slice(start, r.at)
+}
+
+// The data of a record, with its names written out. Only types that may hold compressed names, or whose
+// size is fixed, are looked into (RFC 1035, RFC 3597 section 4). All others stay exactly as they came.
+fn Reader.data(var r: Reader, rtype: Int, rclass: Int, end: Int) -> Text! {
+    if rclass == CLASS_IN {
+        if rtype == 1 or rtype == 28 {
+            if end - r.at != (if rtype == 1 { 4 } else { 16 }) { fail "address has the wrong size" }
+            return r.take(end - r.at, end)
+        }
+        // SRV, KX, PX. Only KX may never be compressed (RFC 2230).
+        if rtype == 33 { return (try r.take(6, end)) + (try r.name_wire(end)) }
+        if rtype == 36 { return (try r.take(2, end)) + (try name_wire(try r.name(end, false))) }
+        if rtype == 26 { return (try r.take(2, end)) + (try r.name_wire(end)) + (try r.name_wire(end)) }
+        // NAPTR
+        if rtype == 35 {
+            var out = try r.take(4, end)
+            for i in 0..3 { out += try r.string(end) }
+            return out + (try r.name_wire(end))
+        }
+    }
+    // NS, MD, MF, CNAME, MB, MG, MR, PTR
+    if [2, 3, 4, 5, 7, 8, 9, 12].contains(rtype) { return r.name_wire(end) }
+    // DNAME may never be compressed (RFC 6672 section 2.5).
+    if rtype == 39 { return name_wire(try r.name(end, false)) }
+    // SOA
+    if rtype == 6 { return (try r.name_wire(end)) + (try r.name_wire(end)) + (try r.take(20, end)) }
+    // MINFO, RP
+    if rtype == 14 or rtype == 17 { return (try r.name_wire(end)) + (try r.name_wire(end)) }
+    // MX, AFSDB, RT
+    if rtype == 15 or rtype == 18 or rtype == 21 { return (try r.take(2, end)) + (try r.name_wire(end)) }
+    // TXT
+    if rtype == 16 {
+        let start = r.at
+        if start == end { fail "TXT record without text" }
+        while r.at < end { let part = try r.string(end) }
+        return r.packet.slice(start, end)
+    }
+    return r.take(end - r.at, end)
+}
+
+fn Reader.record(var r: Reader, update: Bool) -> Record! {
+    let all = r.packet.len
+    let name = try r.name(all, true)
+    let rtype = try r.u16(all)
+    let rclass = try r.u16(all)
+    let high = try r.u16(all)
+    let low = try r.u16(all)
+    let size = try r.u16(all)
+    try r.need(size, all)
+    let end = r.at + size
+    if rtype == TYPE_OPT {
+        // Here the class and the time are the size, code, version and flags of EDNS, so nothing may change them.
+        return Record { name: name, rtype: rtype, rclass: rclass, ttl: high * 65536 + low, data: try r.take(size, end) }
+    }
+    // An update may name records without giving their data (RFC 2136).
+    let data = if update and size == 0 { "" } else { try r.data(rtype, rclass, end) }
+    if r.at != end { fail "record data has the wrong size" }
+    // A time with its highest bit set counts as zero (RFC 2181 section 8).
+    let ttl = if high >= 32768 { 0 } else { high * 65536 + low }
+    return Record { name: name, rtype: rtype, rclass: rclass, ttl: ttl, data: data }
+}
+
+fn read_edns(o: Record) -> Edns! {
+    if o.name.len != 0 { fail "EDNS record has a name" }
+    var r = Reader { packet: o.data, at: 0, steps: 0 }
+    var options: List[EdnsOption] = []
+    let end = o.data.len
+    while r.at < end {
+        let code = try r.u16(end)
+        let size = try r.u16(end)
+        options.push(EdnsOption { code: code, data: try r.take(size, end) })
+    }
+    return Edns {
+        udp_size: o.rclass, extended_rcode: o.ttl >> 24, version: (o.ttl >> 16) & 255,
+        dnssec_ok: (o.ttl & 32768) != 0, options: options
+    }
+}
+
+// Reads one whole message. Bytes after the last record are an error. The reserved header bit is ignored.
+pub fn parse(packet: Text) -> Message! {
+    if packet.len < HEADER_SIZE { fail "message ends too early" }
+    if packet.len > MAX_MESSAGE { fail "message is longer than 65535 bytes" }
+    var r = Reader { packet: packet, at: 0, steps: 0 }
+    let all = packet.len
+    let id = try r.u16(all)
+    let flags = try r.u16(all)
+    let header = Header {
+        id: id, response: (flags & 0x8000) != 0, opcode: (flags >> 11) & 15, authoritative: (flags & 0x0400) != 0,
+        truncated: (flags & 0x0200) != 0, recursion_desired: (flags & 0x0100) != 0,
+        recursion_available: (flags & 0x0080) != 0, authentic_data: (flags & 0x0020) != 0,
+        checking_disabled: (flags & 0x0010) != 0, rcode: flags & 15
+    }
+    let update = header.opcode == OPCODE_UPDATE
+    var counts: List[Int] = []
+    for i in 0..4 { counts.push(try r.u16(all)) }
+    var queries: List[Query] = []
+    for i in 0..counts[0] {
+        let name = try r.name(all, true)
+        let qtype = try r.u16(all)
+        queries.push(Query { name: name, qtype: qtype, qclass: try r.u16(all) })
+    }
+    var sections: List[List[Record]] = [[], [], []]
+    var edns: Edns? = Option.None
+    for s in 0..3 {
+        for i in 0..counts[s + 1] {
+            let record = try r.record(update)
+            if record.rtype == TYPE_OPT {
+                if s != 2 { fail "EDNS record outside the additional section" }
+                if edns.is_some() { fail "more than one EDNS record" }
+                edns = Option.Some(try read_edns(record))
+                continue
+            }
+            if record.rtype == TYPE_TSIG and (s != 2 or i != counts[3] - 1) { fail "signature is not the last record" }
+            sections[s].push(record)
+        }
+    }
+    if r.at != all { fail "bytes after the last record" }
+    return Message { header: header, queries: queries, answers: sections[0], authority: sections[1], additional: sections[2], edns: edns }
+}
+
+fn u16(n: Int) -> Text! {
+    if n < 0 or n > 65535 { fail "number does not fit in 16 bits" }
+    return Text.from_bytes([n / 256, n % 256])
+}
+
+fn u32(n: Int) -> Text! {
+    if n < 0 or n > 4294967295 { fail "number does not fit in 32 bits" }
+    return (try u16(n / 65536)) + (try u16(n % 65536))
+}
+
+// The name in full, as in DNSSEC and in `Record.data`.
+pub fn name_wire(name: List[Text]) -> Text! {
+    var out = ""
+    for label in name {
+        if label.len < 1 or label.len > 63 { fail "label is not 1 to 63 bytes" }
+        out += (try Text.from_bytes([label.len])) + label
+        if out.len + 1 > MAX_NAME { fail "name is longer than 255 bytes" }
+    }
+    return out + (try Text.from_bytes([0]))
+}
+
+// Where an ending of a name stands, and how many pointers follow each other from there.
+struct Place { at: Int, chain: Int }
+struct Writer { out: Text, seen: Map[Text, Place] }
+
+// Other readers give up on long chains, some after 16 pointers.
+const MAX_CHAIN = 8
+
+// Points back to an ending that is already there. Only an exact match counts, so capital letters survive.
+fn Writer.name(var w: Writer, name: List[Text]) -> ! {
+    let wire = try name_wire(name)
+    var end = 0
+    var found: Place? = Option.None
+    while wire.byte(end) != 0 {
+        found = w.seen.get(wire.slice(end, wire.len))
+        if found.is_some() { break }
+        end += 1 + wire.byte(end)
+    }
+    let place = found.otherwise(Place { at: 0, chain: 0 })
+    let chain = if found.is_some() { place.chain + 1 } else { 0 }
+    var at = 0
+    while at < end {
+        // A pointer has 14 bits.
+        if w.out.len < 16384 and chain < MAX_CHAIN { w.seen.set(wire.slice(at, wire.len), Place { at: w.out.len, chain: chain }) }
+        let next = at + 1 + wire.byte(at)
+        w.out += wire.slice(at, next)
+        at = next
+    }
+    w.out += if found.is_some() { try u16(0xc000 | place.at) } else { try Text.from_bytes([0]) }
+}
+
+fn Writer.record(var w: Writer, r: Record) -> ! {
+    if r.rtype == TYPE_OPT { fail "EDNS belongs in its own field" }
+    if r.ttl > 2147483647 { fail "time to live is too long" }
+    try w.name(r.name)
+    w.out += (try u16(r.rtype)) + (try u16(r.rclass)) + (try u32(r.ttl)) + (try u16(r.data.len)) + r.data
+}
+
+fn edns_wire(e: Edns) -> Text! {
+    if e.extended_rcode < 0 or e.extended_rcode > 255 or e.version < 0 or e.version > 255 { fail "EDNS number does not fit" }
+    var data = ""
+    for o in e.options { data += (try u16(o.code)) + (try u16(o.data.len)) + o.data }
+    let bits = e.extended_rcode * 16777216 + e.version * 65536 + (if e.dnssec_ok { 32768 } else { 0 })
+    return (try Text.from_bytes([0])) + (try u16(TYPE_OPT)) + (try u16(e.udp_size)) + (try u32(bits)) + (try u16(data.len)) + data
+}
+
+fn write(m: Message, short: Bool) -> Text! {
+    let h = m.header
+    if h.opcode < 0 or h.opcode > 15 or h.rcode < 0 or h.rcode > 15 { fail "opcode or response code does not fit" }
+    var flags = h.opcode << 11 | h.rcode
+    if h.response { flags = flags | 0x8000 }
+    if h.authoritative { flags = flags | 0x0400 }
+    if h.truncated or short { flags = flags | 0x0200 }
+    if h.recursion_desired { flags = flags | 0x0100 }
+    if h.recursion_available { flags = flags | 0x0080 }
+    if h.authentic_data { flags = flags | 0x0020 }
+    if h.checking_disabled { flags = flags | 0x0010 }
+    let extra = if m.edns.is_some() { 1 } else { 0 }
+    var w = Writer { out: (try u16(h.id)) + (try u16(flags)) + (try u16(m.queries.len)), seen: Map.new() }
+    if short { w.out += (try u32(0)) + (try u16(extra)) } else {
+        w.out += (try u16(m.answers.len)) + (try u16(m.authority.len)) + (try u16(m.additional.len + extra))
+    }
+    for q in m.queries {
+        try w.name(q.name)
+        w.out += (try u16(q.qtype)) + (try u16(q.qclass))
+    }
+    let opt = match m.edns { Some(e) => try edns_wire(e), None => "" }
+    if short { return w.out + opt }
+    for r in m.answers { try w.record(r) }
+    for r in m.authority { try w.record(r) }
+    // EDNS comes first here, because a signature has to stay last.
+    w.out += opt
+    for i in 0..m.additional.len {
+        if m.additional[i].rtype == TYPE_TSIG and i != m.additional.len - 1 { fail "signature is not the last record" }
+        try w.record(m.additional[i])
+    }
+    return w.out
+}
+
+// Writes a message of at most `limit` bytes. A response that is too long keeps only its question and EDNS and is
+// marked as cut off, so that the asker comes back over TCP instead of using half an answer.
+// A signed response is never cut, because its signature would no longer fit.
+pub fn encode(m: Message, limit: Int) -> Text! {
+    if limit < 512 or limit > MAX_MESSAGE { fail "limit is not 512 to 65535 bytes" }
+    let full = try write(m, false)
+    if full.len <= limit { return full }
+    if not m.header.response or m.additional.any(fn(r) = r.rtype == TYPE_TSIG) { fail "message is longer than its limit" }
+    let short = try write(m, true)
+    if short.len > limit { fail "message is longer than its limit" }
+    return short
+}
+
+fn hex(t: Text) -> Text! {
+    var bytes: List[Int] = []
+    var high = -1
+    for i in 0..t.len {
+        let c = t.byte(i)
+        if c == 32 { continue }
+        let v = if c >= 48 and c <= 57 { c - 48 } else { if c >= 97 and c <= 102 { c - 87 } else { fail "not hex" } }
+        if high < 0 { high = v } else {
+            bytes.push(high * 16 + v)
+            high = -1
+        }
+    }
+    if high >= 0 { fail "odd hex" }
+    return Text.from_bytes(bytes)
+}
+
+fn why(p: Text) -> Text {
+    let m = parse(p) catch reason { return reason }
+    return "accepted"
+}
+
+// A response for www.example.com with a CNAME, an A, an MX and an SOA record whose names are compressed, and EDNS.
+fn sample() -> Text! = hex("1234 8180 0001 0002 0001 0002" +
+    " 03777777 076578616d706c65 03636f6d 00 0001 0001" +
+    " c00c 0005 0001 0000003c 0006 03636470 c010" +
+    " c02d 0001 0001 0000003c 0004 c0000201" +
+    " c010 0006 0001 00000e10 0018 c02d c010 00000001 00000002 00000003 00000004 00000005" +
+    " c010 000f 0001 0000003c 0004 000a c00c" +
+    " 00 0029 04d0 00008000 0008 000a 0004 01020304")
+
+test "all sections, compressed names and EDNS are read" {
+    let m = try parse(try sample())
+    expect m.header.id == 0x1234 and m.header.response and m.header.recursion_desired and m.header.recursion_available
+    expect not m.header.authoritative and not m.header.truncated and not m.header.authentic_data and m.header.rcode == 0
+    expect m.queries.len == 1 and m.queries[0].name == ["www", "example", "com"] and m.queries[0].qtype == 1
+    expect m.answers.len == 2 and m.authority.len == 1 and m.additional.len == 1
+    expect m.answers[0].data == (try name_wire(["cdp", "example", "com"]))
+    expect m.answers[1].name == ["cdp", "example", "com"] and m.answers[1].ttl == 60
+    expect m.answers[1].data == (try hex("c0000201"))
+    let soa = (try name_wire(["cdp", "example", "com"])) + (try name_wire(["example", "com"]))
+    expect m.authority[0].data.starts_with(soa) and m.authority[0].data.len == soa.len + 20
+    expect m.additional[0].data == (try hex("000a")) + (try name_wire(["www", "example", "com"]))
+    let e = try m.edns.or_fail("no EDNS")
+    expect e.udp_size == 1232 and e.dnssec_ok and e.version == 0 and e.extended_rcode == 0
+    expect e.options.len == 1 and e.options[0].code == 10 and e.options[0].data.len == 4
+}
+
+test "what is written reads back the same" {
+    let m = try parse(try sample())
+    let again = try encode(m, 65535)
+    expect (try parse(again)) == m
+    expect (try encode(try parse(again), 65535)) == again
+}
+
+test "every shorter packet and every extra byte is refused" {
+    let p = try sample()
+    for i in 0..p.len { expect why(p.slice(0, i)) != "accepted" }
+    expect why(p + "x") == "bytes after the last record"
+}
+
+test "every changed byte gives an answer or an error and never stops the program" {
+    let p = try sample()
+    for i in 0..p.len {
+        for v in [0, 1, 12, 63, 64, 127, 128, 191, 192, 193, 255] {
+            let changed = p.slice(0, i) + (try Text.from_bytes([v])) + p.slice(i + 1, p.len)
+            let m = parse(changed) catch reason { continue }
+            expect (try parse(try encode(m, 65535))) == m
+        }
+    }
+}
+
+test "pointers that loop, lead forward or into the header are refused" {
+    let head = try hex("0000 0100 0001 0000 0000 0000")
+    let tail = try hex("0001 0001")
+    expect why(head + (try hex("c00c")) + tail) == "compression pointer does not lead back"
+    expect why(head + (try hex("c00e")) + tail) == "compression pointer does not lead back"
+    expect why(head + (try hex("0161c00c")) + tail) == "compression pointer does not lead back"
+    expect why(head + (try hex("c000")) + tail) == "compression pointer into the header"
+    expect why(head + (try hex("40")) + tail) == "unsupported label type"
+    expect why(head + (try hex("80")) + tail) == "unsupported label type"
+}
+
+test "a compressed name has to lie before the place that points to it" {
+    // The pointer in the second record leads to a label in the first one that is as long as everything up to and past it.
+    let head = try hex("0000 8000 0000 0002 0000 0000")
+    let first = try hex("00 ff00 0001 00000000 0002")
+    let second = try hex("00 0002 0001 00000000 0002 c017")
+    let tail = try hex("6161616100")
+    expect why(head + first + (try hex("0c00")) + second) == "compressed name is not an earlier name"
+    expect why(head + first + (try hex("1200")) + second + tail) == "compressed name is not an earlier name"
+    let good = try parse(head + first + (try hex("0000")) + second)
+    expect good.answers[1].data == (try hex("00"))
+}
+
+test "a compressed name may not grow past 255 bytes" {
+    let label = (try Text.from_bytes([63])) + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    let first = label + label + label + (try hex("00 0001 0001"))
+    let head = try hex("0000 0100 0002 0000 0000 0000")
+    let fits = (try Text.from_bytes([61])) + label.slice(1, 62)
+    let over = (try Text.from_bytes([62])) + label.slice(1, 63)
+    let m = try parse(head + first + fits + (try hex("c00c 0001 0001")))
+    expect (try name_wire(m.queries[1].name)).len == 255
+    expect why(head + first + over + (try hex("c00c 0001 0001"))) == "name is longer than 255 bytes"
+}
+
+test "many pointers to one long name are stopped" {
+    var name = ""
+    for i in 0..126 { name += try hex("0161") }
+    var p = (try hex("0000 8000 0001 1400 0000 0000")) + name + (try hex("00 0001 0001"))
+    let record = try hex("c00c 0063 0001 00000000 0000")
+    for i in 0..5120 { p += record }
+    expect p.len < 65535 and why(p) == "message names need too much work"
+}
+
+test "types that may never be compressed are refused when they are" {
+    let head = try hex("0000 8000 0001 0001 0000 0000 0161 00 0001 0001")
+    let bad = "compressed name where none is allowed"
+    expect why(head + (try hex("00 0027 0001 00000000 0002 c00c"))) == bad
+    expect why(head + (try hex("00 0024 0001 00000000 0004 0001 c00c"))) == bad
+    expect why(head + (try hex("00 0027 0001 00000000 0003 0161 00"))) == "accepted"
+    expect why(head + (try hex("00 0024 0001 00000000 0005 0001 0161 00"))) == "accepted"
+}
+
+test "written names never need a long chain of pointers" {
+    var m = try parse(try sample())
+    var ends: List[Text] = []
+    m.answers = []
+    for i in 0..60 {
+        ends.push("n{i}")
+        m.answers.push(Record { name: ends.reversed(), rtype: 1, rclass: 1, ttl: 0, data: "abcd" })
+    }
+    let p = try encode(m, 65535)
+    expect (try parse(p)) == m
+    var longest = 0
+    var at = 12
+    while at < p.len - 1 {
+        // Follows whatever looks like a pointer, so it counts at least the real ones.
+        var hops = 0
+        var here = at
+        while here < p.len - 1 and p.byte(here) >= 192 and hops < 100 {
+            here = (p.byte(here) - 192) * 256 + p.byte(here + 1)
+            hops += 1
+            while here < p.len - 1 and p.byte(here) > 0 and p.byte(here) < 64 { here += 1 + p.byte(here) }
+        }
+        if hops > longest { longest = hops }
+        at += 1
+    }
+    expect longest <= MAX_CHAIN
+}
+
+test "many long chains of pointers are stopped" {
+    // One record holds 5000 pointers, each to the one before it. Every other record starts at the last of them.
+    var chain = try hex("00")
+    for i in 0..5000 {
+        let to = if i == 0 { 23 } else { 24 + (i - 1) * 2 }
+        chain += try Text.from_bytes([192 | to / 256, to % 256])
+    }
+    let last = 24 + 4999 * 2
+    var p = (try hex("0000 8000 0000 0401 0000 0000 00 ff00 0001 00000000")) + (try u16(chain.len)) + chain
+    let record = (try u16(0xc000 | last)) + (try hex("0063 0001 00000000 0000"))
+    let one = p.slice(0, 6) + (try u16(2)) + p.slice(8, p.len) + record
+    expect why(one) == "accepted"
+    for i in 0..1024 { p += record }
+    expect p.len < 65535 and why(p) == "message names need too much work"
+}
+
+test "a full message of long reverse names is read" {
+    var zone = ""
+    for i in 0..31 { zone += try hex("0130") }
+    zone += try hex("03697036 0461727061 00")
+    var p = (try hex("0000 8000 0001 0000 0000 0000")) + zone + (try hex("00fc 0001"))
+    var count = 0
+    while p.len + 16 <= 65535 {
+        p += try hex("0131 c00c 000c 0001 0000003c 0002 c00c")
+        count += 1
+    }
+    p = p.slice(0, 6) + (try u16(count)) + p.slice(8, p.len)
+    expect count > 4000 and why(p) == "accepted"
+}
+
+test "sizes of record data are checked" {
+    let head = try hex("0000 8000 0000 0001 0000 0000")
+    let bad = "record data has the wrong size"
+    expect why(head + (try hex("00 0001 0001 00000000 0003 010203"))) == "address has the wrong size"
+    expect why(head + (try hex("00 001c 0001 00000000 0004 01020304"))) == "address has the wrong size"
+    expect why(head + (try hex("00 0002 0001 00000000 0002 0000"))) == bad
+    expect why(head + (try hex("00 0005 0001 00000000 0002 0161"))) == "name ends too early"
+    expect why(head + (try hex("00 0010 0001 00000000 0000"))) == "TXT record without text"
+    expect why(head + (try hex("00 0010 0001 00000000 0002 0561"))) == "message ends too early"
+    expect why(head + (try hex("00 0021 0001 00000000 0008 000100020003 0000"))) == bad
+    expect why(head + (try hex("00 0023 0001 00000000 0008 00010002 0153 00 00 00"))) == "name ends too early"
+    expect why(head + (try hex("00 0023 0001 00000000 0009 00010002 0153 00 00 00"))) == "accepted"
+    // Unknown types stay as they are, also when they look like pointers (RFC 3597).
+    let m = try parse(head + (try hex("00 ff00 0001 00000000 0002 c00c")))
+    expect m.answers[0].data == (try hex("c00c"))
+}
+
+test "EDNS has to be alone, unnamed and in its place" {
+    let opt = try hex("00 0029 0200 00000000 0000")
+    let query = " 00 0001 0001"
+    expect why((try hex("0000 0100 0001 0000 0000 0001" + query)) + opt) == "accepted"
+    expect why((try hex("0000 0100 0001 0000 0000 0002" + query)) + opt + opt) == "more than one EDNS record"
+    expect why((try hex("0000 0100 0001 0001 0000 0000" + query)) + opt) == "EDNS record outside the additional section"
+    expect why(try hex("0000 0100 0001 0000 0000 0001" + query + " 0161 00 0029 0200 00000000 0000")) == "EDNS record has a name"
+    expect why(try hex("0000 0100 0001 0000 0000 0001" + query + " 00 0029 0200 00000000 0005 000a 0004 01")) == "message ends too early"
+    let m = try parse(try hex("0000 0100 0001 0000 0000 0001" + query + " 00 0029 1000 01020000 0000"))
+    let e = try m.edns.or_fail("no EDNS")
+    expect e.extended_rcode == 1 and e.version == 2 and not e.dnssec_ok and e.udp_size == 4096
+}
+
+test "a signature has to be the last record" {
+    let tsig = " 00 00fa 00ff 00000000 0001 00"
+    let a = " 00 0001 0001 00000000 0004 7f000001"
+    expect why(try hex("0000 0000 0000 0000 0000 0002" + a + tsig)) == "accepted"
+    expect why(try hex("0000 0000 0000 0000 0000 0002" + tsig + a)) == "signature is not the last record"
+    expect why(try hex("0000 0000 0000 0001 0000 0000" + tsig)) == "signature is not the last record"
+}
+
+test "an update may leave out record data" {
+    let empty = " 0161 00 0001 00ff 00000000 0000"
+    expect why(try hex("0000 2800 0000 0001 0000 0000" + empty)) == "accepted"
+    expect why(try hex("0000 2800 0000 0001 0000 0000 0161 00 0006 00ff 00000000 0000")) == "accepted"
+    expect why(try hex("0000 0000 0000 0001 0000 0000 0161 00 0006 00ff 00000000 0000")) == "name ends too early"
+}
+
+test "a time with its highest bit set counts as zero" {
+    let m = try parse(try hex("0000 8000 0000 0002 0000 0000 00 0001 0001 80000001 0004 7f000001 00 0001 0001 7fffffff 0004 7f000001"))
+    expect m.answers[0].ttl == 0 and m.answers[1].ttl == 2147483647
+}
+
+test "a response that is too long is cut to its question and marked" {
+    var m = try parse(try sample())
+    let r = m.answers[1]
+    for i in 0..100 { m.answers.push(r) }
+    let long = try encode(m, 65535)
+    let short = try encode(m, 1232)
+    expect long.len > 1232 and short.len <= 1232
+    let s = try parse(short)
+    expect s.header.truncated and s.answers.len == 0 and s.authority.len == 0 and s.additional.len == 0
+    expect s.queries == m.queries and s.edns == m.edns and s.header.id == m.header.id
+    expect (try encode(m, long.len)) == long and not (try parse(long)).header.truncated
+    m.header.response = false
+    let refused = encode(m, 1232) catch reason { reason }
+    expect refused == "message is longer than its limit"
+}
+
+test "a signed response is never cut" {
+    var m = try parse(try sample())
+    let r = m.answers[1]
+    for i in 0..100 { m.answers.push(r) }
+    m.additional.push(Record { name: [], rtype: 250, rclass: 255, ttl: 0, data: "x" })
+    let refused = encode(m, 1232) catch reason { reason }
+    expect refused == "message is longer than its limit"
+}
+
+test "capital letters and dots inside labels survive" {
+    var m = try parse(try sample())
+    m.queries[0].name = ["WwW", "a.b", "com"]
+    m.answers[0].name = ["www", "a.b", "com"]
+    expect (try parse(try encode(m, 65535))) == m
+}
+
+test "values that do not fit are refused when writing" {
+    let good = try parse(try sample())
+    var m = good
+    m.header.id = 65536
+    expect (encode(m, 65535) catch reason { reason }) == "number does not fit in 16 bits"
+    m = good
+    m.header.rcode = 16
+    expect (encode(m, 65535) catch reason { reason }) == "opcode or response code does not fit"
+    m = good
+    m.answers[0].ttl = -1
+    expect (encode(m, 65535) catch reason { reason }) == "number does not fit in 32 bits"
+    m = good
+    m.answers[0].name = [""]
+    expect (encode(m, 65535) catch reason { reason }) == "label is not 1 to 63 bytes"
+    expect (encode(good, 100) catch reason { reason }) == "limit is not 512 to 65535 bytes"
+}

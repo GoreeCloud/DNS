@@ -5,8 +5,11 @@ permissions:
 jobs:
   codi-question:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: GoreeCloud/codi
@@ -16,7 +19,13 @@ jobs:
       - run: rustup toolchain install 1.99.1 --profile minimal
       - run: cargo +1.99.1 build --release --locked --manifest-path .codi-compiler/Cargo.toml
       - run: .codi-compiler/target/release/codi test src/dns/question.codi
-      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi --check
+      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi src/dns/message.codi src/dns/compare.codi --check
+      - run: .codi-compiler/target/release/codi test src/dns/message.codi
       - run: .codi-compiler/target/release/codi test src/dns/fixture.codi
         env:
           CODI_CFLAGS: "-D_GNU_SOURCE -Werror=implicit-function-declaration" # Codi issue #44; remove after verified upstream fix
+      - run: .codi-compiler/target/release/codi build src/dns/compare.codi -o compare
+      - run: python3 -m venv venv && venv/bin/pip install --no-deps --require-hashes -r tests/conformance/requirements.txt
+      # The first seed never changes, so a failure can be repeated. The second is new in every run and is printed.
+      - run: venv/bin/python tests/conformance/compare.py ./compare --messages 5000 --damaged 40000 --seed 1
+      - run: venv/bin/python tests/conformance/compare.py ./compare --messages 5000 --damaged 40000 --seed "$GITHUB_RUN_ID"
