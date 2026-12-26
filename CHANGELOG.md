@@ -1,3 +1,6 @@
 # Changelog
 ## 2026-12-26 — planning edition 0.1.0
 Established first-party product plan, architecture, scope, privacy, security, competitive objectives, roadmap, qualification gates and open tasks. Documentation only; no executable or deployment.
+
+## Development increment
+Added a bounded classic DNS question decoder in Codi and tests. Network service and general protocol conformance remain unimplemented.
