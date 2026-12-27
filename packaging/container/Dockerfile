@@ -14,21 +14,22 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc lib
 COPY packaging/unbound/build.sh /build.sh
 RUN JOBS=4 sh /build.sh /opt/gcdns
 
+# Every file gets its rights here, because those of the copy of the repository depend on the computer.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS service
 RUN apt-get update -qq && apt-get upgrade -y -qq && apt-get install -y -qq --no-install-recommends libssl3t64 libexpat1 && rm -rf /var/lib/apt/lists/* \
   && install -d -o 65532 -g 65532 -m 700 /var/lib/gcdns-unbound
-COPY --from=validator /opt/gcdns/sbin/unbound /opt/gcdns/sbin/unbound-anchor /opt/gcdns/sbin/unbound-checkconf /opt/gcdns/sbin/
-COPY --from=validator /opt/gcdns/LICENSE.unbound /opt/gcdns/
-COPY --from=resolver /gcdns /opt/gcdns/bin/gcdns
-COPY LICENSE THIRD_PARTY_NOTICES.md /opt/gcdns/
-COPY packaging/unbound/unbound.conf packaging/container/gcdns.json /etc/gcdns/
-COPY packaging/container/validator.sh /opt/gcdns/bin/validator.sh
+COPY --chmod=755 --from=validator /opt/gcdns/sbin/unbound /opt/gcdns/sbin/unbound-anchor /opt/gcdns/sbin/unbound-checkconf /opt/gcdns/sbin/
+COPY --chmod=644 --from=validator /opt/gcdns/LICENSE.unbound /opt/gcdns/
+COPY --chmod=755 --from=resolver /gcdns /opt/gcdns/bin/gcdns
+COPY --chmod=644 LICENSE THIRD_PARTY_NOTICES.md /opt/gcdns/
+COPY --chmod=644 packaging/unbound/unbound.conf packaging/container/gcdns.json /etc/gcdns/
+COPY --chmod=755 packaging/container/validator.sh /opt/gcdns/bin/validator.sh
 USER 65531:65531
 CMD ["/opt/gcdns/bin/gcdns", "serve", "/etc/gcdns/gcdns.json"]
 
 # Only for a trial: asks for well-known names for some days and counts.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS asker
 RUN apt-get update -qq && apt-get upgrade -y -qq && apt-get install -y -qq --no-install-recommends python3-dnspython && rm -rf /var/lib/apt/lists/*
-COPY tests/service/trial.py tests/service/watch.py /asker/tests/service/
+COPY --chmod=644 tests/service/trial.py tests/service/watch.py /asker/tests/service/
 USER 65533:65533
 CMD ["python3", "-B", "/asker/tests/service/watch.py"]
