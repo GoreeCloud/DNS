@@ -2,6 +2,10 @@
 
 Nothing has been released. The [product changelog](../CHANGELOG.md) covers the plan, this page covers the code.
 
+## 2026-12-27: filters
+
+- Added [filters](filters.md): lists of names to block, from files in the usual formats, with exceptions, with the reason in every answer, and also for names that hide behind an alias.
+
 ## 2026-12-27: container and a trial for days
 
 - Added an [image](service.md) with both programs, built from source with fixed revisions, and settings for a trial that nobody can reach.

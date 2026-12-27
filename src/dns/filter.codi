@@ -1,0 +1,294 @@
+// SPDX-License-Identifier: Apache-2.0
+// Which names are blocked, from lists in the usual formats: hosts files, plain names, and the rules of ad blockers. Nothing here
+// touches files or the network.
+//
+// The lists stay in memory as they were read. A table says where in them each name is, so a million rules need little room, a name
+// is found without going through them, and every answer can say which rule it was.
+
+pub struct Source { pub name: Text, pub text: Text }
+// `rules`: lines that are used. `strange`: lines that are no rule for names, or that ask for something which is not done here.
+pub struct Count { pub name: Text, pub rules: Int, pub strange: Int }
+pub struct Rules { lists: List[Source], pub counts: List[Count], slots: List[Int], used: Int, seed: Int }
+pub struct Hit { pub blocked: Bool, pub list: Text, pub rule: Text }
+
+// A slot holds the place in the text plus one, the length of the name, what the rule does, and the number of its list. 0 is empty.
+const BELOW = 1
+const ALLOW = 2
+const IMPORTANT = 4
+
+fn low(b: Int) -> Int = if b >= 65 and b <= 90 { b + 32 } else { b }
+fn slot_at(n: Int) -> Int = (n & 0xffffffff) - 1
+fn slot_len(n: Int) -> Int = n >> 32 & 255
+fn slot_what(n: Int) -> Int = n >> 40 & 7
+fn slot_list(n: Int) -> Int = n >> 44 & 0xffff
+
+fn start(hash: Int, size: Int) -> Int {
+    let n = wrap_mul(hash ^ (hash >> 32 & 0xffffffff), 0x1e3779b97f4a7c15)
+    return (n >> 20 & 0xffffffffff) % size
+}
+// From the last letter to the first, so that on the way to a whole name the numbers of all names above it come by.
+fn hashed(t: Text, from: Int, to: Int, seed: Int) -> Int {
+    var n = seed
+    var i = to
+    while i > from {
+        i -= 1
+        n = wrap_mul(n ^ low(t.byte(i)), 1099511628211)
+    }
+    return n
+}
+fn same(a: Text, at: Int, b: Text, from: Int, len: Int) -> Bool {
+    for i in 0..len { if low(a.byte(at + i)) != low(b.byte(from + i)) { return false } }
+    return true
+}
+
+fn empty(size: Int) -> List[Int] {
+    var l: List[Int] = []
+    for i in 0..size { l.push(0) }
+    return l
+}
+fn Rules.put(var r: Rules, slot: Int, text: Text) {
+    if r.used * 3 >= r.slots.len * 2 { r.grow() }
+    let at = slot_at(slot)
+    let len = slot_len(slot)
+    var i = start(hashed(text, at, at + len, r.seed), r.slots.len)
+    while r.slots[i] != 0 {
+        let old = r.slots[i]
+        // The same rule from another list, or twice in one.
+        if slot_what(old) == slot_what(slot) and slot_len(old) == len and same(r.lists[slot_list(old)].text, slot_at(old), text, at, len) { return }
+        i = (i + 1) % r.slots.len
+    }
+    r.slots[i] = slot
+    r.used += 1
+}
+fn Rules.grow(var r: Rules) {
+    let old = r.slots
+    r.slots = empty(old.len * 2)
+    for s in old {
+        if s != 0 {
+            let at = slot_at(s)
+            var i = start(hashed(r.lists[slot_list(s)].text, at, at + slot_len(s), r.seed), r.slots.len)
+            while r.slots[i] != 0 { i = (i + 1) % r.slots.len }
+            r.slots[i] = s
+        }
+    }
+}
+
+fn is_space(b: Int) -> Bool = b == 32 or b == 9 or b == 13
+// Whether this part of a text is a name that somebody can ask for. `least`: how many labels it needs.
+fn is_name(t: Text, from: Int, to: Int, least: Int) -> Bool {
+    if to <= from or to - from > 253 { return false }
+    var labels = 1
+    var len = 0
+    var digits = true
+    for i in from..to {
+        let b = low(t.byte(i))
+        if b == 46 {
+            if len == 0 { return false }
+            labels += 1
+            len = 0
+            digits = true
+        } else {
+            let digit = b >= 48 and b <= 57
+            if not (digit or (b >= 97 and b <= 122) or b == 45 or b == 95) { return false }
+            if not digit { digits = false }
+            len += 1
+            if len > 63 { return false }
+        }
+    }
+    // The end of a name is never a number, but the end of an address is.
+    return len > 0 and not digits and labels >= least
+}
+
+fn at_word(t: Text, from: Int, to: Int, word: Text) -> Bool = to - from == word.len and same(t, from, word, 0, word.len)
+fn one_of(t: Text, from: Int, to: Int, words: List[Text]) -> Bool = words.any(fn(w) = at_word(t, from, to, w))
+fn word_end(t: Text, from: Int, to: Int) -> Int {
+    var i = from
+    while i < to and not is_space(t.byte(i)) { i += 1 }
+    return i
+}
+fn skip_space(t: Text, from: Int, to: Int) -> Int {
+    var i = from
+    while i < to and is_space(t.byte(i)) { i += 1 }
+    return i
+}
+
+// Reads one line. Gives 0 for one that says nothing, 1 for a rule, and -1 for something strange.
+fn Rules.line(var r: Rules, t: Text, first: Int, last: Int, list: Int) -> Int {
+    var from = skip_space(t, first, last)
+    var to = last
+    while to > from and is_space(t.byte(to - 1)) { to -= 1 }
+    if from == to { return 0 }
+    let mark = t.byte(from)
+    // Remarks begin with # or !, and some lists have a title in brackets.
+    if mark == 35 or mark == 33 or mark == 91 { return 0 }
+    for i in from + 1..to {
+        if t.byte(i) == 35 and is_space(t.byte(i - 1)) {
+            to = i
+            break
+        }
+    }
+    while to > from and is_space(t.byte(to - 1)) { to -= 1 }
+
+    let slot = fn(at: Int, end: Int, what: Int) = at + 1 | end - at << 32 | what << 40 | list << 44
+    let one = word_end(t, from, to)
+    if one < to {
+        // A line of a hosts file: an address that leads nowhere, and names. Any other address would send people somewhere.
+        if not one_of(t, from, one, ["0.0.0.0", "127.0.0.1", "::", "::1", "::0"]) { return -1 }
+        var i = skip_space(t, one, to)
+        var got = 0
+        while i < to {
+            var end = word_end(t, i, to)
+            let next = skip_space(t, end, to)
+            if end > i + 1 and t.byte(end - 1) == 46 { end -= 1 }
+            if is_name(t, i, end, 2) and not one_of(t, i, end, ["localhost.localdomain"]) {
+                r.put(slot(i, end, 0), t)
+                got = 1
+            } else {
+                // Every hosts file names the computer itself.
+                if got == 0 and not one_of(t, i, end, ["localhost", "localhost.localdomain", "local", "broadcasthost", "0.0.0.0", "ip6-localhost", "ip6-loopback"]) { got = -1 }
+            }
+            i = next
+        }
+        return got
+    }
+
+    var what = 0
+    if to - from > 2 and t.byte(from) == 64 and t.byte(from + 1) == 64 {
+        what = ALLOW
+        from += 2
+    }
+    var bars = 0
+    while bars < 2 and from < to and t.byte(from) == 124 {
+        bars += 1
+        from += 1
+    }
+    if bars == 2 { what = what | BELOW }
+    if bars > 0 {
+        // What follows the name: the end of a name, and perhaps that the rule is important. All else is about web pages.
+        var end = from
+        while end < to and t.byte(end) != 94 and t.byte(end) != 36 and t.byte(end) != 124 { end += 1 }
+        let rest = t.slice(end, to)
+        if rest == "^$important" { what = what | IMPORTANT } else { if not ["", "^", "^|", "|"].contains(rest) { return -1 } }
+        to = end
+    } else {
+        // `*.example` in lists of names means the name and all that is below it.
+        if to - from > 2 and t.byte(from) == 42 and t.byte(from + 1) == 46 {
+            what = what | BELOW
+            from += 2
+        }
+        if to > from + 1 and t.byte(to - 1) == 46 { to -= 1 }
+    }
+    if not is_name(t, from, to, if bars > 0 { 1 } else { 2 }) { return -1 }
+    r.put(slot(from, to, what), t)
+    return 1
+}
+
+// The largest list that is taken, in bytes. A place in it has to fit into a slot.
+pub const LARGEST = 67108864
+pub const MOST_LISTS = 100
+
+// `seed` is a random number, so that nobody can make up names that all end up in the same place.
+pub fn read(lists: List[Source], seed: Int) -> Rules! {
+    if lists.len > MOST_LISTS { fail "at most {MOST_LISTS} lists" }
+    var r = Rules { lists: lists, counts: [], slots: empty(1024), used: 0, seed: seed }
+    for n in 0..lists.len {
+        let t = lists[n].text
+        if t.len > LARGEST { fail "{lists[n].name}: this list is too large" }
+        var rules = 0
+        var strange = 0
+        var from = 0
+        while from < t.len {
+            var to = from
+            while to < t.len and t.byte(to) != 10 { to += 1 }
+            let got = r.line(t, from, to, n)
+            if got > 0 { rules += 1 }
+            if got < 0 { strange += 1 }
+            from = to + 1
+        }
+        // A web page instead of a list, for example. Nobody would notice that nothing is blocked.
+        if rules == 0 { fail "{lists[n].name}: there is no rule for names in this list" }
+        r.counts.push(Count { name: lists[n].name, rules: rules, strange: strange })
+    }
+    return r
+}
+pub fn Rules.is_empty(r: Rules) -> Bool = r.used == 0
+
+// The rule that decides about a name, if there is one. An exception wins over a block, and an important rule over all others. Of two
+// that are equally strong, the one for the longer name is given.
+pub fn Rules.find(r: Rules, name: Text) -> Option[Hit] {
+    if r.used == 0 or name.len == 0 or name.len > 253 { return Option.None }
+    var best = 0
+    var rank = 0
+    var n = r.seed
+    var i = name.len
+    while i > 0 {
+        i -= 1
+        n = wrap_mul(n ^ low(name.byte(i)), 1099511628211)
+        if i == 0 or name.byte(i - 1) == 46 {
+            var s = start(n, r.slots.len)
+            while r.slots[s] != 0 {
+                let slot = r.slots[s]
+                let what = slot_what(slot)
+                if slot_len(slot) == name.len - i and (i == 0 or what & BELOW != 0) and same(r.lists[slot_list(slot)].text, slot_at(slot), name, i, name.len - i) {
+                    let mine = 1 + (if what & ALLOW != 0 { 1 } else { 0 }) + (if what & IMPORTANT != 0 { 2 } else { 0 })
+                    if mine >= rank {
+                        rank = mine
+                        best = slot
+                    }
+                }
+                s = (s + 1) % r.slots.len
+            }
+        }
+    }
+    if best == 0 { return Option.None }
+    let what = slot_what(best)
+    let list = r.lists[slot_list(best)]
+    let rule = (if what & ALLOW != 0 { "@@" } else { "" }) + (if what & BELOW != 0 { "||" } else { "|" }) + list.text.slice(slot_at(best), slot_at(best) + slot_len(best)) + (if what & IMPORTANT != 0 { "^$important" } else { "^" })
+    return Option.Some(Hit { blocked: what & ALLOW == 0, list: list.name, rule: rule })
+}
+
+fn said(r: Rules, name: Text) -> Text = match r.find(name) { Some(h) => (if h.blocked { "no " } else { "yes " }) + h.list + " " + h.rule, None => "" }
+fn from_text(t: Text) -> Rules! = read([Source { name: "A", text: t }], 12345)
+
+test "hosts files" {
+    let r = try from_text("# a remark\n127.0.0.1 localhost\n::1 localhost ip6-localhost\n0.0.0.0 Ads.Example # why\n0.0.0.0\ttwo.example  three.example.\r\n192.0.2.1 elsewhere.example\n0.0.0.0 0.0.0.0\n")
+    expect said(r, "ads.example") == "no A |Ads.Example^" and said(r, "ADS.example") != "" and said(r, "two.example") != "" and said(r, "three.example") == "no A |three.example^"
+    // Only the name itself, as in a real hosts file.
+    expect said(r, "x.ads.example") == "" and said(r, "example") == "" and said(r, "localhost") == "" and said(r, "elsewhere.example") == ""
+    expect r.counts[0].rules == 2 and r.counts[0].strange == 1
+}
+test "lists of names" {
+    let r = try from_text("one.example\n*.two.example\n  three.example.  \nfour\n1.2.3.4\nb\u{fc}cher.example\na..example\n-_-.example")
+    expect said(r, "one.example") != "" and said(r, "x.one.example") == "" and said(r, "two.example") == "no A ||two.example^" and said(r, "a.b.two.example") != ""
+    expect said(r, "three.example") != "" and said(r, "four") == "" and said(r, "1.2.3.4") == "" and said(r, "-_-.example") != ""
+    expect r.counts[0].rules == 4 and r.counts[0].strange == 4
+}
+test "rules of ad blockers" {
+    let r = try from_text("[Adblock Plus 2.0]\n! remark\n||ads.example^\n@@||good.ads.example^\n|only.example^\n||zip^\n||page.example^$third-party\n/banner[0-9]+/\nsite.example##.ad\n||a*b.example^\n||path.example/ads^")
+    expect said(r, "ads.example") == "no A ||ads.example^" and said(r, "x.y.ads.example") == "no A ||ads.example^" and said(r, "bads.example") == ""
+    expect said(r, "good.ads.example") == "yes A @@||good.ads.example^" and said(r, "x.good.ads.example").starts_with("yes")
+    expect said(r, "only.example") == "no A |only.example^" and said(r, "x.only.example") == "" and said(r, "anything.zip") == "no A ||zip^"
+    expect said(r, "page.example") == "" and said(r, "path.example") == "" and r.counts[0].strange == 5
+}
+test "which rule wins" {
+    let r = try read([Source { name: "A", text: "||one.example^\n||two.example^$important\n||three.example^\n||x.three.example^\n@@||four.example^$important\n||four.example^$important" }, Source { name: "Mine", text: "@@||one.example^\n@@||two.example^\n@@three.example\n||one.example^" }], 7)
+    expect said(r, "one.example") == "yes Mine @@||one.example^" and said(r, "two.example") == "no A ||two.example^$important" and said(r, "four.example").starts_with("yes")
+    // An exception for one name is not one for those below it.
+    expect said(r, "three.example").starts_with("yes") and said(r, "y.x.three.example") == "no A ||x.three.example^"
+    expect r.used == 9 and r.counts.map(fn(c) = c.rules) == [6, 4]
+}
+test "many rules, and names that are not there" {
+    var lines: List[Text] = []
+    for i in 0..20000 { lines.push(if i % 2 == 0 { "||n{i}.example^" } else { "0.0.0.0 n{i}.example" }) }
+    let r = try from_text(lines.join("\n"))
+    var wrong = 0
+    for i in 0..20000 {
+        if said(r, "n{i}.example") == "" or said(r, "m{i}.example") != "" or (said(r, "x.n{i}.example") != "") != (i % 2 == 0) { wrong += 1 }
+    }
+    expect wrong == 0 and r.used == 20000 and r.slots.len >= 20000
+}
+test "a list without rules is a mistake" {
+    let nothing = from_text("<!doctype html>\n<p>Not found</p>") catch why { return expect_text(why, "there is no rule for names") }
+    expect false
+}
+fn expect_text(t: Text, part: Text) -> ! { if not t.contains(part) { fail t } }

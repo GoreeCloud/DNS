@@ -19,7 +19,7 @@ jobs:
       - run: rustup toolchain install 1.99.1 --profile minimal
       - run: cargo +1.99.1 build --release --locked --manifest-path .codi-compiler/Cargo.toml
       - run: .codi-compiler/target/release/codi test src/dns/question.codi
-      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi src/dns/message.codi src/dns/compare.codi src/dns/address.codi src/dns/forward.codi src/dns/cache.codi src/dns/config.codi src/dns/limits.codi src/dns/cookies.codi src/dns/server.codi --check
+      - run: .codi-compiler/target/release/codi format src/dns/question.codi src/dns/fixture.codi src/dns/message.codi src/dns/compare.codi src/dns/address.codi src/dns/forward.codi src/dns/cache.codi src/dns/config.codi src/dns/limits.codi src/dns/cookies.codi src/dns/filter.codi src/dns/server.codi --check
       - run: .codi-compiler/target/release/codi test src/dns/message.codi
       - run: .codi-compiler/target/release/codi test src/dns/address.codi
       - run: .codi-compiler/target/release/codi test src/dns/forward.codi
@@ -27,6 +27,7 @@ jobs:
       - run: .codi-compiler/target/release/codi test src/dns/config.codi
       - run: .codi-compiler/target/release/codi test src/dns/limits.codi
       - run: .codi-compiler/target/release/codi test src/dns/cookies.codi
+      - run: .codi-compiler/target/release/codi test src/dns/filter.codi
       - run: .codi-compiler/target/release/codi test src/dns/fixture.codi
       - run: .codi-compiler/target/release/codi build src/dns/compare.codi -o compare
       - run: python3 -m venv venv && venv/bin/pip install --no-deps --require-hashes -r tests/conformance/requirements.txt
@@ -38,9 +39,11 @@ jobs:
           .codi-compiler/target/release/codi build src/dns/server.codi -o gcdns
           ./gcdns check examples/home.json
           venv/bin/python tests/service/forwarding.py ./gcdns --rounds 100 --seed "$GITHUB_RUN_ID"
+          venv/bin/python tests/service/filtering.py ./gcdns --names 8000 --seed "$GITHUB_RUN_ID" --large 1000000
       - run: |
           .codi-compiler/target/release/codi build src/dns/server.codi -o gcdns-thread
           venv/bin/python tests/service/forwarding.py ./gcdns-thread --rounds 20 --seed "$GITHUB_RUN_ID"
+          venv/bin/python tests/service/filtering.py ./gcdns-thread --names 800 --seed "$GITHUB_RUN_ID"
         env:
           CODI_CC: gcc
           CODI_CFLAGS: "-fsanitize=thread -O1 -g"

@@ -22,3 +22,6 @@ Unbound checks DNSSEC behind the resolver. See [DNSSEC](docs/dnssec.md). Not rel
 
 ## Development increment: services
 Both programs can run as services with systemd. See [service](docs/service.md). Not released or deployed.
+
+## Development increment: filters
+Names from lists are blocked, and every answer says which rule it was. See [filters](docs/filters.md). Not released or deployed.

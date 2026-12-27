@@ -1,6 +1,6 @@
 # Forwarding resolver
 
-`src/dns/server.codi` is the first part of GoreeCloud DNS that answers questions. It takes them over UDP and TCP, asks other servers, and remembers answers in memory. **It is a development version.** Nothing is released or deployed, and it does not filter anything. [DNSSEC](dnssec.md) is checked if Unbound runs behind it.
+`src/dns/server.codi` is the first part of GoreeCloud DNS that answers questions. It takes them over UDP and TCP, asks other servers, and remembers answers in memory. **It is a development version.** Nothing is released or deployed, and nobody but its owner decides what it [blocks](filters.md). [DNSSEC](dnssec.md) is checked if Unbound runs behind it.
 
 ## Try it
 
@@ -21,6 +21,7 @@ The addresses of the servers in the example belong to nobody. Put in your own.
 | `upstreams` | 1 to 8 servers, as addresses, in the order in which they are asked. `checks_dnssec` is for [our own validator](dnssec.md) |
 | `cache` | How many answers are remembered, 0 to 1000000. 8192 if it is left out |
 | `rate` | How many questions one asker may send in a second, 10 to 100000. 200 if it is left out |
+| `filters`, `blocked` | Lists of names to block, see [filters](filters.md). Nothing is blocked if they are left out |
 
 A setting that is unknown, missing or doubled is an error. If one of the places to listen is taken, nothing starts.
 
@@ -61,4 +62,4 @@ This needs a Codi in which [those who serve take turns](https://github.com/Goree
 
 ## Not there yet
 
-Encryption to askers and servers, cookies towards other servers, filters, and own zones. Dynamic updates, zone transfers and signed questions are refused.
+Encryption to askers and servers, cookies towards other servers, and own zones. Dynamic updates, zone transfers and signed questions are refused.

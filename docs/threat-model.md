@@ -24,7 +24,7 @@ First edition, 2026-12-26, for the planned service and the code that exists. It 
 | Any packet, from clients and from upstream servers | Message reader | None |
 | Clients | Resolver | Only after an address rule or a verified identity |
 | Resolver | Upstream and authoritative servers | None without DNSSEC or a verified TLS connection |
-| Filter lists and imports | Policy | None until checked. Never code |
+| Filter lists and imports | Policy | None until checked. Never code. A [list](filters.md) can only block names, or let through what another list blocks. A broken one stops the start |
 | Management | Data plane | Signed-in people only, on a separate listener |
 
 ## Threats and answers
