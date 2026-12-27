@@ -36,6 +36,7 @@ def main():
     ok(all(show(u, "ActiveState") == "inactive" and show(u, "UnitFileState") == "disabled" for u in BOTH) and not ports(), "installing starts nothing", ports())
     ok(SETTINGS.stat().st_mode & 0o777 == 0o600, "only the administrator reads the settings")
     code, said = run("systemctl", "enable", "--now", *BOTH); ok(code == 0 and until(works), "both start, and a question goes through both", said + journal("gcdns") + journal("gcdns-unbound"))
+    if bad: raise SystemExit("it does not even start")
     ok(works(tcp=True) and works(at="::1"), "over TCP and IPv6 as well")
     ok(ports() == ["127.0.0.1:5300", "127.0.0.1:5335", "[::1]:5300"], "only this computer can reach them", ports())
     for u in BOTH:
