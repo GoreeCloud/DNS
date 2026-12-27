@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """How many remembered answers `gcdns` gives in a second, on this computer and with made-up names. This is a measurement, not a test.
 
-Usage: speed.py <gcdns> [more programs to compare] [--seconds 5] [--turns 3] [--callers 4] [--at-once 16]
+Usage: speed.py <gcdns> [more programs to compare] [--seconds 5] [--turns 3] [--callers 4] [--at-once 16] [--list file]
 """
 import argparse, json, os, socket, statistics, subprocess, tempfile, threading
 from pathlib import Path
@@ -22,9 +22,10 @@ def free():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
 
 def once(program, caller, a):
+    lists = {"filters": [{"name": "List", "file": a.list}]} if a.list else {}
     v = Validator(); port = free()
     with tempfile.NamedTemporaryFile("w", suffix=".json") as f:
-        json.dump({"listen": ["127.0.0.1"], "port": port, "allow": ["127.0.0.0/8"], "upstreams": [{"address": "127.0.0.1", "port": v.port, "checks_dnssec": True}], "cache": 8192, "rate": 100000}, f); f.flush()
+        json.dump({"listen": ["127.0.0.1"], "port": port, "allow": ["127.0.0.0/8"], "upstreams": [{"address": "127.0.0.1", "port": v.port, "checks_dnssec": True}], "cache": 8192, "rate": 100000, **lists}, f); f.flush()
         p = subprocess.Popen([program, "serve", f.name], stdout=subprocess.PIPE, text=True)
         try:
             if not p.stdout.readline().startswith("ready"): raise SystemExit(f"{program} did not start")
@@ -35,7 +36,7 @@ def once(program, caller, a):
 
 def main():
     a = argparse.ArgumentParser(); a.add_argument("programs", nargs="+"); a.add_argument("--seconds", type=float, default=5); a.add_argument("--turns", type=int, default=3)
-    a.add_argument("--callers", type=int, default=4); a.add_argument("--at-once", type=int, default=16); a = a.parse_args(); all = {p: [] for p in a.programs}
+    a.add_argument("--callers", type=int, default=4); a.add_argument("--at-once", type=int, default=16); a.add_argument("--list", help="a file with names to block"); a = a.parse_args(); all = {p: [] for p in a.programs}
     with tempfile.TemporaryDirectory() as t:
         caller = f"{t}/speed"; subprocess.run(["cc", "-O2", "-Wall", "-Wextra", "-pthread", str(Path(__file__).with_name("speed.c")), "-o", caller], check=True)
         # In turns, so that other work on the computer slows all of them.

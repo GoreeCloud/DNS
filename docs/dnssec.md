@@ -35,7 +35,7 @@ In the file of `gcdns`, the only server is Unbound:
 | The asker wants to check it itself (CD) | The answer as it came, without the mark |
 | Unbound does not run | No answer. Never an unchecked one. What was checked before is still given until its time is over |
 
-An answer from which `gcdns` had to leave something out is never marked.
+An answer from which `gcdns` had to leave something out, or that it [blocks](filters.md), is never marked.
 
 ## Which Unbound
 

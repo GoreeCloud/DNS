@@ -157,14 +157,53 @@ pub fn refused_because(m: message.Message) -> Int? {
 }
 const EXPLANATION = 15
 
-// What is kept of an answer. `proven`: our validator has checked every record of it. `why`: what was wrong with the proof.
-pub struct Kept { proven: Bool, why: Int?, rcode: Int, answers: List[message.Record], authority: List[message.Record], additional: List[message.Record], pub ttl: Int }
+// A name as people write it. A point inside of a label becomes something that no list holds, so that it can't be taken for a border.
+pub fn dotted(name: List[Text]) -> Text = name.map(fn(l) = if l.contains(".") { l.split(".").join("\u{0}") } else { l }).join(".")
+
+// Whether an address that leads nowhere is given for a blocked name, or the answer that there is no such name.
+pub enum Block { Nowhere, NoName }
+const BLOCKED = 15
+const BLOCKED_TTL = 10
+
+// The answer for a blocked name. Whoever is let in again should not have to wait for long, so it counts for 10 seconds.
+pub fn blocked(m: message.Message, how: Block, note: Text) -> Kept! {
+    let q = m.queries[0]
+    let nowhere = match how { Nowhere => true, NoName => false }
+    var answers: List[message.Record] = []
+    if nowhere and (q.qtype == 1 or q.qtype == 28) {
+        let data = if q.qtype == 1 { [0, 0, 0, 0] } else { [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }
+        answers.push(message.Record { name: q.name, rtype: q.qtype, rclass: 1, ttl: BLOCKED_TTL, data: try Text.from_bytes(data) })
+    }
+    return Kept { proven: false, why: Option.Some(BLOCKED), note: note, rcode: if nowhere { 0 } else { NAME_ERROR }, answers: answers, authority: [], additional: [], ttl: BLOCKED_TTL }
+}
+
+// The names that an answer sends the asker on to: aliases, and the other servers of HTTPS and SVCB records.
+pub fn Kept.leads_to(k: Kept) -> List[Text] {
+    var out: List[Text] = []
+    for r in k.answers {
+        let from = if r.rtype == 5 { 0 } else { if r.rtype == 64 or r.rtype == 65 { 2 } else { -1 } }
+        if from >= 0 {
+            var name: List[Text] = []
+            var at = from
+            while at < r.data.len and r.data.byte(at) != 0 and at + 1 + r.data.byte(at) <= r.data.len {
+                name.push(r.data.slice(at + 1, at + 1 + r.data.byte(at)))
+                at += 1 + r.data.byte(at)
+            }
+            if name.len > 0 { out.push(dotted(name)) }
+        }
+    }
+    return out
+}
+
+// What is kept of an answer. `proven`: our validator has checked every record of it. `why`: what was wrong with the proof, or that it is
+// blocked, and `note` says it in words.
+pub struct Kept { proven: Bool, why: Int?, note: Text, rcode: Int, answers: List[message.Record], authority: List[message.Record], additional: List[message.Record], pub ttl: Int }
 
 // Every server failed. That is remembered for a moment too, so that nobody asks the same again and again (RFC 9520).
-pub fn failed() -> Kept = Kept { proven: false, why: Option.None, rcode: SERVER_FAILURE, answers: [], authority: [], additional: [], ttl: 2 }
+pub fn failed() -> Kept = Kept { proven: false, why: Option.None, note: "", rcode: SERVER_FAILURE, answers: [], authority: [], additional: [], ttl: 2 }
 
 // The answer is there, but its proof is wrong. Asking somebody else would only be a way around the check.
-pub fn unproven(why: Int) -> Kept = Kept { proven: false, why: Option.Some(why), rcode: SERVER_FAILURE, answers: [], authority: [], additional: [], ttl: 5 }
+pub fn unproven(why: Int) -> Kept = Kept { proven: false, why: Option.Some(why), note: "", rcode: SERVER_FAILURE, answers: [], authority: [], additional: [], ttl: 5 }
 
 const DAY = 86400
 const HOUR = 3600
@@ -197,7 +236,7 @@ pub fn keep(m: message.Message, to: message.Message, checks: Bool) -> Kept! {
     let authority = m.authority.filter(fn(r) = wanted(r, q.qtype, secure))
     let additional = m.additional.filter(fn(r) = r.rtype != 250 and wanted(r, q.qtype, secure))
     let proven = checks and m.header.authentic_data and not to.header.checking_disabled and not strange
-    return Kept { proven: proven, why: Option.None, rcode: m.header.rcode, answers: answers, authority: authority, additional: additional, ttl: lifetime(m.header.rcode, q.qtype, answers, authority) }
+    return Kept { proven: proven, why: Option.None, note: "", rcode: m.header.rcode, answers: answers, authority: authority, additional: additional, ttl: lifetime(m.header.rcode, q.qtype, answers, authority) }
 }
 
 // Whether a name in full is below another one, at the border of a label.
@@ -284,7 +323,7 @@ pub fn respond(to: message.Message, kept: Kept, age: Int, tcp: Bool) -> Text! {
     out.header.authentic_data = kept.proven and (to.header.authentic_data or wants_dnssec(to))
     match kept.why {
         Some(w) => {
-            let note = message.EdnsOption { code: EXPLANATION, data: try Text.from_bytes([w / 256, w % 256]) }
+            let note = message.EdnsOption { code: EXPLANATION, data: (try Text.from_bytes([w / 256, w % 256])) + kept.note }
             var options = out.edns.map(fn(e) = e.options).otherwise([])
             options.push(note)
             out = with_options(out, options)
@@ -497,4 +536,21 @@ test "what is wrong with a proof is passed on" {
     var plain = q
     plain.edns = Option.None
     expect not (try message.parse(try respond(plain, unproven(7), 0, false))).edns.is_some()
+}
+
+test "a blocked name leads nowhere, and the asker is told why" {
+    let q = try question()
+    let r = try message.parse(try respond(q, try blocked(q, Block.Nowhere, "Ads: ||example^"), 0, false))
+    expect r.header.rcode == 0 and r.answers.len == 1 and r.answers[0].data == (try hex("0000 0000")) and r.answers[0].ttl == BLOCKED_TTL and not r.header.authentic_data
+    expect (try message.parse(try respond(q, try blocked(q, Block.NoName, ""), 0, false))).header.rcode == NAME_ERROR
+    var other = q
+    other.queries[0].qtype = 28
+    expect (try blocked(other, Block.Nowhere, "")).answers[0].data.len == 16
+    other.queries[0].qtype = 65
+    expect (try blocked(other, Block.Nowhere, "")).answers.len == 0
+}
+test "where an answer leads" {
+    var k = failed()
+    k.answers = [record(["a"], 5, 1, try hex("0361 6473 0474 6573 7400")), record(["a"], 1, 1, try hex("0161 0000")), record(["a"], 65, 1, try hex("0001 0378 2e79 0162 0000 01")), record(["a"], 65, 1, try hex("0001 00"))]
+    expect k.leads_to() == ["ads.test", "x\u{0}y.b"]
 }

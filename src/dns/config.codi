@@ -2,11 +2,15 @@
 // What the service is told to do, from a JSON file. Everything that is not understood is an error, so that a slip of the pen never
 // makes the resolver do less, or allow more, than its owner thinks.
 use address
+use filter
+use forward
 use std.json
 
 // `checks`: it is our own validator on this computer, and what it says about DNSSEC counts.
 pub struct Upstream { pub address: Text, pub port: Int, pub checks: Bool }
-pub struct Config { pub listen: List[Text], pub port: Int, pub allow: List[address.Network], pub upstreams: List[Upstream], pub cache: Int, pub rate: Int }
+pub struct Config { pub listen: List[Text], pub port: Int, pub allow: List[address.Network], pub upstreams: List[Upstream], pub cache: Int, pub rate: Int, pub filters: List[Filter], pub blocked: forward.Block }
+// A list of names to block or to let through, and the file that it is in.
+pub struct Filter { pub name: Text, pub file: Text }
 
 fn only(fields: List[json.Field], known: List[Text], what: Text) -> ! {
     var seen: Set[Text] = Set.new()
@@ -30,7 +34,7 @@ fn number(j: json.Json, name: Text, least: Int, most: Int, usual: Int) -> Int! {
 
 pub fn read(source: Text) -> Config! {
     let j = try json.parse(source)
-    try only(try fields(j, "the file"), ["listen", "port", "allow", "upstreams", "cache", "rate"], "the file")
+    try only(try fields(j, "the file"), ["listen", "port", "allow", "upstreams", "cache", "rate", "filters", "blocked"], "the file")
     let port = try number(j, "port", 1, 65535, 53)
     var listen: List[Text] = []
     for l in try list(j, "listen", 8) {
@@ -63,7 +67,26 @@ pub fn read(source: Text) -> Config! {
     }
     // Otherwise, an answer that the validator refuses would simply come from the other one.
     if upstreams.any(fn(u) = u.checks) and not upstreams.all(fn(u) = u.checks) { fail "`upstreams`: either all servers check DNSSEC or none. With both, a wrong answer would get around the check" }
-    return Config { listen: listen, port: port, allow: allow, upstreams: upstreams, cache: try number(j, "cache", 0, 1000000, 8192), rate: try number(j, "rate", 10, 100000, 200) }
+    var filters: List[Filter] = []
+    if j.get("filters").is_some() {
+        for l in try list(j, "filters", filter.MOST_LISTS) {
+            try only(try fields(l, "a filter"), ["name", "file"], "a filter")
+            let name = try written(try l.get("name").or_fail("a filter needs a `name`"), "name")
+            // The name goes into answers, so it has to be short and plain.
+            var plain = name.trim() == name and name.len > 0 and name.len <= 40
+            for i in 0..name.len { if name.byte(i) < 32 or name.byte(i) == 127 { plain = false } }
+            if not plain { fail "`filters`: a name has 1 to 40 letters" }
+            if filters.any(fn(f) = f.name == name) { fail "`filters` has {json.quoted(name)} twice" }
+            let file = try written(try l.get("file").or_fail("{json.quoted(name)} needs a `file`"), "file")
+            if not file.starts_with("/") { fail "`filters`: {json.quoted(file)} has to begin with /" }
+            filters.push(Filter { name: name, file: file })
+        }
+    }
+    let blocked = match j.get("blocked") {
+        Some(v) => match try written(v, "blocked") { "nowhere" => forward.Block.Nowhere, "no such name" => forward.Block.NoName, _ => fail "`blocked` has to be \"nowhere\" or \"no such name\"" }
+        None => forward.Block.Nowhere
+    }
+    return Config { listen: listen, port: port, allow: allow, upstreams: upstreams, cache: try number(j, "cache", 0, 1000000, 8192), rate: try number(j, "rate", 10, 100000, 200), filters: filters, blocked: blocked }
 }
 
 const GOOD = "\{\"listen\": [\"127.0.0.1\", \"::1\"], \"port\": 5300, \"allow\": [\"127.0.0.0/8\"], \"upstreams\": [\{\"address\": \"192.0.2.1\"}, \{\"address\": \"2001:db8::1\", \"port\": 5353}]}"
@@ -95,4 +118,11 @@ test "a validator is on this computer, and has no way around it" {
     expect one("[{mine}, \{\"address\": \"192.0.2.1\"}]").contains("get around the check")
     expect one("[{mine.split("127.0.0.1").join("192.168.1.1")}]").contains("not on this computer")
     expect one("[{mine.split("true").join("1")}]") == "`checks_dnssec` has to be true or false"
+}
+test "filters" {
+    let one = fn(more: Text) = why(GOOD.slice(0, GOOD.len - 1) + ", " + more + "}")
+    let ads = "\{\"name\": \"Ads\", \"file\": \"/etc/gcdns/ads.txt\"}"
+    expect one("\"filters\": [{ads}], \"blocked\": \"no such name\"") == "accepted" and (try read(GOOD)).filters.len == 0
+    expect one("\"filters\": [{ads}, {ads}]").contains("twice") and one("\"filters\": [{ads.split("/etc").join("etc")}]").contains("begin with /")
+    expect one("\"filters\": [{ads.split("Ads").join("")}]").contains("1 to 40") and one("\"blocked\": \"maybe\"").contains("has to be") and one("\"filters\": [{ads.split("file").join("path")}]").contains("no setting")
 }
