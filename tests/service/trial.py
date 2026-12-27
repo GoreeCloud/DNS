@@ -61,6 +61,7 @@ def trial(a, g, u, port, inner):
         start = time.monotonic()
         try: m = dns.query.tcp(dns.message.make_query(name, kind, want_dnssec=True), "127.0.0.1", port=inner, timeout=20); return f"{said(m)} {why(m)} after {(time.monotonic() - start) * 1000:.0f} ms"
         except (dns.exception.DNSException, OSError) as e: return repr(e)[:60]
+    begin = time.monotonic()
     def differs(name, kind):
         m, took = ask(name, kind)
         with lock: first.append(took)
@@ -80,7 +81,7 @@ def trial(a, g, u, port, inner):
             r = differs(*w); tries = [r]
             for _ in range(2):
                 if isinstance(r, tuple): time.sleep(5); r = differs(*w); tries.append(r)
-            if len(tries) > 1: odd[w] = tries; r = "different three times" if isinstance(r, tuple) else r + ", but not at first"
+            if len(tries) > 1: odd[w] = (f"{time.monotonic() - begin:.0f} s after the start", tries); r = "different three times" if isinstance(r, tuple) else r + ", but not at first"
             with lock:
                 found[r] += 1
     threads = [threading.Thread(target=compare) for _ in range(2)]; [x.start() for x in threads]; [x.join() for x in threads]

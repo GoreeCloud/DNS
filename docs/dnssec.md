@@ -47,17 +47,23 @@ Release 1.26.3 of December 9, 2026, BSD license, built from the source of its ma
 
 On December 26, 2026, both programs also ran for less than a minute on private ports of one computer, with the real root. `example.com` and `nlnetlabs.nl` came back proven, domains without signatures without the mark, and `dnssec-failed.org`, which is broken on purpose, was refused. That trial and a slower test after it showed two faults, which are repaired: the resolver gave up on the validator too early, and Unbound by itself throws away every answer that took longer than 1.9 seconds.
 
-### A longer trial with the real internet
+### Trials with the real internet
 
-`tests/service/trial.py` runs both programs on private ports, asks for 134 well-known names, and compares the answers with a public resolver that checks DNSSEC as well. On December 26, 2026, for 25 minutes on a home connection:
+`tests/service/trial.py` runs both programs on private ports, asks for 134 well-known names, and compares the answers with a public resolver that checks DNSSEC as well. On December 26, 2026, on a home connection, it found two faults in our settings of Unbound. Both are repaired:
 
-- **1,340 questions compared with 1.1.1.1:** 1,326 were the same. In 10, all about `cdc.gov`, ours were proven and theirs were not. Two other public resolvers agreed with ours. Four failed twice in a row.
-- **Then 14,512 questions like in a home:** all got an answer, 95 of 100 within 146 ms, but 477 of them were a failure.
-- **The cause of most failures** was IPv6 that does not reach the internet. With `prefer-ip4`, 1 of 220 new questions failed, instead of 21 of 220. The one that is left came from comparing random capital letters, and works when it is asked again.
-- **Broken on purpose:** both domains were refused, one of them without a reason, because it took too long.
-- **Memory:** about 51 MB for both at the end.
+- **IPv6 that does not reach the internet.** Many homes have such addresses. Every tenth new question failed, because Unbound gives up after a number of tries. It asks over IPv4 first now.
+- **Interruptions.** After 150 seconds without a connection, Unbound called every server dead for up to 15 minutes. Now it answers again within a second. `tests/service/interruption.py` checks this in CI.
 
-The whole trial was not repeated after this repair. When many questions were asked at once several times in a row, the connection stopped passing them on for a short while. So the program asks slowly now.
+| | First trial | With both repairs |
+| --- | --- | --- |
+| 1,340 questions compared with 1.1.1.1 | 14 different twice in a row | 10 different, all about `cdc.gov` |
+| Then questions like in a home | 14,512, of which 477 failed | 9,716, of which 24 failed |
+| 95 of 100 of those within | 146 ms | 62 ms |
+
+- For `cdc.gov`, our answers were proven and those of 1.1.1.1 were not. Two other public resolvers agreed with ours.
+- Both domains that are broken on purpose were refused. For one of them there was no reason, because it took too long.
+- Every question got an answer, and both programs together used 47 MB at the end.
+- Some of the failures come from comparing random capital letters: a few large sites give a different answer to every question. Asking again helps. Why the others failed was not looked at.
 
 ## Not there yet
 
