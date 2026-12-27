@@ -2,6 +2,11 @@
 
 Nothing has been released. The [product changelog](../CHANGELOG.md) covers the plan, this page covers the code.
 
+## 2026-12-27: container and a trial for days
+
+- Added an [image](service.md) with both programs, built from source with fixed revisions, and settings for a trial that nobody can reach.
+- Added `tests/service/watch.py`, which asks slowly for days and counts.
+
 ## 2026-12-26: services
 
 - Added [services for systemd](service.md) for the resolver and Unbound, a program that installs and removes them, and a test on a throwaway computer.
