@@ -17,13 +17,15 @@ Restart=on-failure
 RestartSec=2
 TimeoutStopSec=20
 
-# A user that exists only while it runs, with one right: to open port 53.
-DynamicUser=yes
+# A user of its own that can't sign in, with one right: to open port 53.
+User=gcdns
+Group=gcdns
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 NoNewPrivileges=yes
 
-# It writes nothing, and sees nothing that is not needed.
+# It writes nothing, and sees nothing that is not needed. The lists come from gcdns-lists and from
+# the administrator.
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
@@ -37,7 +39,7 @@ ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 TemporaryFileSystem=/etc:ro /var:ro
-BindReadOnlyPaths=/etc/ld.so.cache
+BindReadOnlyPaths=/etc/ld.so.cache /var/lib/gcdns-lists /etc/gcdns/lists
 RestrictAddressFamilies=AF_INET AF_INET6
 RestrictNamespaces=yes
 RestrictRealtime=yes

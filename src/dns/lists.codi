@@ -1,0 +1,137 @@
+// SPDX-License-Identifier: Apache-2.0
+// Fetches the lists of names to block, checks them, and puts them in place of the old ones. A program of its own, so that the
+// resolver itself never needs the right to write files or to call websites. The resolver notices the new files by itself.
+//
+//   gcdns-lists <file>             the same settings as for gcdns
+//   gcdns-lists <file> smaller     also takes a list that has lost more than half of its rules
+use config
+use filter
+use std.files
+use std.hash
+use std.http
+use std.json
+use std.random
+
+const HOPS = 5
+const PATIENCE = 120000
+
+// The part of an address up to the path, such as "https://lists.example", and the name of the computer in it.
+fn origin(url: Text) -> Text {
+    let rest = url.slice(8, url.len)
+    var end = rest.len
+    for i in 0..rest.len {
+        if "/?#".contains(rest.slice(i, i + 1)) {
+            end = i
+            break
+        }
+    }
+    return "https://" + rest.slice(0, end)
+}
+fn host(url: Text) -> Text {
+    let o = origin(url)
+    return o.slice(8, o.len).split(":")[0]
+}
+// Where an answer sends us on to. Never to a place without encryption.
+fn next(url: Text, to: Text) -> Text! {
+    if to.starts_with("https://") { return to }
+    if to.starts_with("/") and not to.starts_with("//") { return origin(url) + to }
+    fail "it leads to a place that is not encrypted or not clear"
+}
+
+// What is known about the file that is there: where it came from, what it held, and the mark that the server gave it.
+struct Mark { from: Text, sha256: Text, tag: Text }
+fn mark_file(f: config.Filter) -> Text = f.file + ".from"
+fn mark_of(f: config.Filter) -> Mark! uses fs.read {
+    let j = try json.parse((try files.read(mark_file(f), 10000)).data)
+    let get = fn(name: Text) -> Text! = match try j.get(name).or_fail("no {name}") { Text(t) => t, _ => fail "no text" }
+    return Mark { from: try get("from"), sha256: try get("sha256"), tag: try get("tag") }
+}
+
+enum Got { Same, New(Text, Text) }
+// `tag` makes the server answer in one line if nothing has changed, so nobody sends the same list every day.
+fn fetch(f: config.Filter, tag: Text) -> Got! uses net.connect, clock {
+    var at = f.from
+    for hop in 0..HOPS {
+        var q = http.ask("GET", at).with_header("User-Agent", "GoreeCloud-DNS (https://github.com/GoreeCloud/DNS)").with_header("Accept", "text/plain, */*;q=0.1")
+        if tag != "" and hop == 0 { q = q.with_header("If-None-Match", tag) }
+        if not f.private { q = q.outside_only() }
+        q.limit = PATIENCE
+        q.most = filter.LARGEST
+        let r = try q.send()
+        if r.status == 200 { return Got.New(r.body, r.header("etag").otherwise("")) }
+        if r.status == 304 and tag != "" and hop == 0 { return Got.Same }
+        if not [301, 302, 303, 307, 308].contains(r.status) { fail "it said {r.status}" }
+        at = try next(at, try r.header("location").or_fail("it leads nowhere"))
+    }
+    fail "it leads from one place to the next without end"
+}
+
+fn rules_in(name: Text, text: Text) -> filter.Rules! uses random = filter.read([filter.Source { name: name, text: text }], try random.int(1, 1 << 60))
+
+// Why a new list is not taken, or nothing.
+fn doubt(new: filter.Rules, before: Int, hosts: List[Text], smaller: Bool) -> Text {
+    let now = new.counts[0].rules
+    // Most often a list that arrived in part, or that its owner has given up.
+    if now * 2 < before and not smaller { return "it has only {now} rules, and had {before}. The old one stays. If this is right, add `smaller`" }
+    // Such a list could never be repaired by itself, and is broken for everybody else as well.
+    for h in hosts { match new.find(h) { Some(hit) => if hit.blocked { return "it blocks {h}, where lists come from, with {hit.rule}. The old one stays" }, None => {} } }
+    return ""
+}
+
+fn update(f: config.Filter, hosts: List[Text], smaller: Bool) -> Text! uses net.connect, clock, random, fs.read, fs.write {
+    let old = if try files.exists(f.file) { (try files.read_target(f.file, filter.LARGEST)).data } else { "" }
+    var tag = ""
+    let mark = mark_of(f) catch why { Mark { from: "", sha256: "", tag: "" } }
+    // Only if the file is still the one that came from there. Otherwise the mark says nothing about it.
+    if old != "" and mark.from == f.from and mark.sha256 == hash.sha256(old) { tag = mark.tag }
+    match try fetch(f, tag) {
+        Same => return "nothing new"
+        New(text, new_tag) => {
+            let new = try rules_in(f.name, text)
+            var before = 0
+            if old != "" and mark.from == f.from { before = (rules_in(f.name, old) catch why { new }).counts[0].rules }
+            let no = doubt(new, before, hosts, smaller)
+            if no != "" { fail no }
+            if text != old { try files.replace(f.file, text) }
+            let fields = [json.Field { name: "from", value: json.Json.Text(f.from) }, json.Field { name: "sha256", value: json.Json.Text(hash.sha256(text)) }, json.Field { name: "tag", value: json.Json.Text(if new_tag.len > 1000 { "" } else { new_tag }) }]
+            try files.replace(mark_file(f), json.write(json.Json.Object(fields), 0))
+            return "{new.counts[0].rules} rules, {new.counts[0].strange} lines not used" + (if text == old { ", the same as before" } else { "" })
+        }
+    }
+}
+
+fn main() -> ! uses io, fs.read, fs.write, net.connect, clock, random, env {
+    let a = args()
+    if a.len < 1 or a.len > 2 or (a.len == 2 and a[1] != "smaller") { fail "use it as: gcdns-lists <file>, or gcdns-lists <file> smaller" }
+    let c = config.read((try files.read_target(a[0], 1000000)).data) catch why { fail "{a[0]}: {why}" }
+    let far = c.filters.filter(fn(f) = f.from != "")
+    if far.len == 0 { return print("no list has a place that it comes `from`") }
+    let hosts = far.map(fn(f) = host(f.from))
+    var failed = 0
+    // One after another. A list that can't be fetched keeps the old one, and does not hold up the others.
+    for f in far {
+        let said = update(f, hosts, a.len == 2) catch why {
+            failed += 1
+            print_error("{f.name}: {why}")
+            continue
+        }
+        print("{f.name}: {said}")
+    }
+    if failed > 0 { fail "{failed} of {far.len} lists were not updated" }
+}
+
+test "addresses" {
+    expect origin("https://a.example/x?y") == "https://a.example" and origin("https://a.example:8443") == "https://a.example:8443" and host("https://a.example:8443/x") == "a.example" and host("https://a.example?q") == "a.example"
+    expect (try next("https://a.example/x/y", "/z")) == "https://a.example/z" and (try next("https://a.example/", "https://b.example/")) == "https://b.example/"
+    for bad in ["http://a.example/", "//b.example/", "z", "file:///etc/passwd", ""] {
+        let to = next("https://a.example/", bad) catch why { "refused" }
+        expect to == "refused"
+    }
+}
+test "which lists are not taken" uses random {
+    let good = try rules_in("A", "||ads.example^\n||more.example^")
+    expect doubt(good, 0, ["lists.example"], false) == "" and doubt(good, 4, ["lists.example"], false) == ""
+    expect doubt(good, 5, ["lists.example"], false).contains("only 2 rules, and had 5") and doubt(good, 5, ["lists.example"], true) == ""
+    expect doubt(try rules_in("A", "||example^\n||x.example^"), 0, ["lists.example"], true).contains("blocks lists.example")
+    expect doubt(try rules_in("A", "||example^\n@@||lists.example^"), 0, ["lists.example"], false) == ""
+}
