@@ -17,6 +17,7 @@ RUN JOBS=4 sh /build.sh /opt/gcdns
 # Every file gets its rights here, because those of the copy of the repository depend on the computer.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS service
 RUN apt-get update -qq && apt-get upgrade -y -qq && apt-get install -y -qq --no-install-recommends libssl3t64 libexpat1 && rm -rf /var/lib/apt/lists/* \
+  && install -d -m 755 /etc/gcdns /opt/gcdns /opt/gcdns/bin /opt/gcdns/sbin \
   && install -d -o 65532 -g 65532 -m 700 /var/lib/gcdns-unbound
 COPY --chmod=755 --from=validator /opt/gcdns/sbin/unbound /opt/gcdns/sbin/unbound-anchor /opt/gcdns/sbin/unbound-checkconf /opt/gcdns/sbin/
 COPY --chmod=644 --from=validator /opt/gcdns/LICENSE.unbound /opt/gcdns/
@@ -29,7 +30,8 @@ CMD ["/opt/gcdns/bin/gcdns", "serve", "/etc/gcdns/gcdns.json"]
 
 # Only for a trial: asks for well-known names for some days and counts.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS asker
-RUN apt-get update -qq && apt-get upgrade -y -qq && apt-get install -y -qq --no-install-recommends python3-dnspython && rm -rf /var/lib/apt/lists/*
+RUN apt-get update -qq && apt-get upgrade -y -qq && apt-get install -y -qq --no-install-recommends python3-dnspython && rm -rf /var/lib/apt/lists/* \
+  && install -d -m 755 /asker /asker/tests /asker/tests/service
 COPY --chmod=644 tests/service/trial.py tests/service/watch.py /asker/tests/service/
 USER 65533:65533
 CMD ["python3", "-B", "/asker/tests/service/watch.py"]
