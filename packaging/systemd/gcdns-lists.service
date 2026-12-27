@@ -1,0 +1,48 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=GoreeCloud DNS: fetches the lists of names to block
+Documentation=https://github.com/GoreeCloud/DNS/blob/main/docs/filters.md
+Wants=network-online.target
+After=network-online.target gcdns.service
+
+[Service]
+Type=oneshot
+LoadCredential=gcdns.json:/etc/gcdns/gcdns.json
+ExecStart=/opt/gcdns/bin/gcdns-lists %d/gcdns.json
+TimeoutStartSec=30min
+
+# The only program here that calls websites. It may write to one folder, which the resolver can only read.
+User=gcdns
+Group=gcdns
+StateDirectory=gcdns-lists
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+# Names of websites are looked up in the way that this computer does it.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+RemoveIPC=yes
+UMask=0077
+LimitCORE=0
+MemoryMax=1G
+TasksMax=64

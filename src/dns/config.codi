@@ -9,8 +9,9 @@ use std.json
 // `checks`: it is our own validator on this computer, and what it says about DNSSEC counts.
 pub struct Upstream { pub address: Text, pub port: Int, pub checks: Bool }
 pub struct Config { pub listen: List[Text], pub port: Int, pub allow: List[address.Network], pub upstreams: List[Upstream], pub cache: Int, pub rate: Int, pub filters: List[Filter], pub blocked: forward.Block }
-// A list of names to block or to let through, and the file that it is in.
-pub struct Filter { pub name: Text, pub file: Text }
+// A list of names to block or to let through, and the file that it is in. `from`: where `gcdns-lists` fetches it, and nothing if
+// somebody writes it by hand. `private`: that place is in a network at home.
+pub struct Filter { pub name: Text, pub file: Text, pub from: Text, pub private: Bool }
 
 fn only(fields: List[json.Field], known: List[Text], what: Text) -> ! {
     var seen: Set[Text] = Set.new()
@@ -70,7 +71,7 @@ pub fn read(source: Text) -> Config! {
     var filters: List[Filter] = []
     if j.get("filters").is_some() {
         for l in try list(j, "filters", filter.MOST_LISTS) {
-            try only(try fields(l, "a filter"), ["name", "file"], "a filter")
+            try only(try fields(l, "a filter"), ["name", "file", "from", "private"], "a filter")
             let name = try written(try l.get("name").or_fail("a filter needs a `name`"), "name")
             // The name goes into answers, so it has to be short and plain.
             var plain = name.trim() == name and name.len > 0 and name.len <= 40
@@ -79,7 +80,13 @@ pub fn read(source: Text) -> Config! {
             if filters.any(fn(f) = f.name == name) { fail "`filters` has {json.quoted(name)} twice" }
             let file = try written(try l.get("file").or_fail("{json.quoted(name)} needs a `file`"), "file")
             if not file.starts_with("/") { fail "`filters`: {json.quoted(file)} has to begin with /" }
-            filters.push(Filter { name: name, file: file })
+            if filters.any(fn(f) = f.file == file) { fail "`filters` has the file {json.quoted(file)} twice" }
+            let from = match l.get("from") { Some(v) => try written(v, "from"), None => "" }
+            // Without encryption, anybody on the way could decide what is blocked here.
+            if l.get("from").is_some() and (not from.starts_with("https://") or from.len > 2000) { fail "`filters`: `from` has to begin with https://" }
+            let private = match l.get("private") { Some(v) => match v { Bool(b) => b, _ => fail "`private` has to be true or false" }, None => false }
+            if private and from == "" { fail "`filters`: `private` is about where a list comes `from`" }
+            filters.push(Filter { name: name, file: file, from: from, private: private })
         }
     }
     let blocked = match j.get("blocked") {
@@ -122,6 +129,10 @@ test "a validator is on this computer, and has no way around it" {
 test "filters" {
     let one = fn(more: Text) = why(GOOD.slice(0, GOOD.len - 1) + ", " + more + "}")
     let ads = "\{\"name\": \"Ads\", \"file\": \"/etc/gcdns/ads.txt\"}"
+    let far = ads.split("}").join(", \"from\": \"https://lists.example/ads.txt\"}")
+    expect one("\"filters\": [{far}]") == "accepted" and one("\"filters\": [{far.split("https").join("http")}]").contains("https://")
+    expect one("\"filters\": [{far.split("}").join(", \"private\": true}")}]") == "accepted" and one("\"filters\": [{ads.split("}").join(", \"private\": true}")}]").contains("comes `from`")
+    expect one("\"filters\": [{ads}, {ads.split("Ads").join("More")}]").contains("the file")
     expect one("\"filters\": [{ads}], \"blocked\": \"no such name\"") == "accepted" and (try read(GOOD)).filters.len == 0
     expect one("\"filters\": [{ads}, {ads}]").contains("twice") and one("\"filters\": [{ads.split("/etc").join("etc")}]").contains("begin with /")
     expect one("\"filters\": [{ads.split("Ads").join("")}]").contains("1 to 40") and one("\"blocked\": \"maybe\"").contains("has to be") and one("\"filters\": [{ads.split("file").join("path")}]").contains("no setting")

@@ -1,6 +1,6 @@
 # Competitive objectives
 
-The [competitive analysis](../COMPETITIVE%20ANALYSIS.md) describes Unbound, AdGuard Home, Pi-hole, Technitium DNS and NextDNS. GoreeCloud DNS does not match any of them today: it has no encryption and no management, and does not fetch lists.
+The [competitive analysis](../COMPETITIVE%20ANALYSIS.md) describes Unbound, AdGuard Home, Pi-hole, Technitium DNS and NextDNS. GoreeCloud DNS does not match any of them today: it has no encryption and no management.
 
 | Goal | Measure | State |
 | --- | --- | --- |

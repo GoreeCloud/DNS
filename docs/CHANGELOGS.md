@@ -2,6 +2,12 @@
 
 Nothing has been released. The [product changelog](../CHANGELOG.md) covers the plan, this page covers the code.
 
+## 2026-12-27: lists from websites
+
+- Added `gcdns-lists`, which [fetches lists](filters.md) over HTTPS and checks them before they replace the old ones, with a timer for once a day.
+- The resolver takes changed lists on while it runs.
+- Changed: `install.sh` needs both programs. The resolver now runs as a user of its own that can't sign in, so that it can read the lists.
+
 ## 2026-12-27: filters
 
 - Added [filters](filters.md): lists of names to block, from files in the usual formats, with exceptions, with the reason in every answer, and also for names that hide behind an alias.

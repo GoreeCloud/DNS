@@ -20,6 +20,8 @@ use std.time
 
 // Times in thousandths of a second. An asker usually gives up after five seconds.
 const PATIENCE = 5000
+// How often the resolver looks whether a list has changed.
+const WATCH = 5000
 const FIRST_TRY = 800
 const NEXT_TRY = 1500
 const REST = 10000
@@ -32,7 +34,7 @@ fn packets_at_once(c: config.Config) -> Int = share_of(PACKETS, c.listen.len, 12
 fn calls_at_once(c: config.Config) -> Int = share_of(CALLS, c.listen.len, 32)
 
 // `resting`: until when each server is left alone, because it did not answer.
-struct Service { config: config.Config, cache: cache.Cache, resting: tasks.Shared[List[Int]], limits: limits.Limits, jar: cookies.Jar, rules: filter.Rules }
+struct Service { config: config.Config, cache: cache.Cache, resting: tasks.Shared[List[Int]], limits: limits.Limits, jar: cookies.Jar, rules: tasks.Shared[filter.Rules] }
 
 fn over_udp(to: config.Upstream, m: message.Message, ms: Int) -> Option[message.Message]! uses net.connect, clock, random {
     let sent = try forward.ask(m, try random.int(0, 65536), try random.bytes(32), to.checks)
@@ -132,12 +134,13 @@ fn Service.fetch_once(s: Service, key: Text, m: message.Message) -> forward.Kept
 // The answer for the asker, unless it leads to a blocked name. An alias in the own domain of a website is a usual way to hide where
 // an advertisement comes from. An exception for the name that was asked for lets the whole answer through.
 fn Service.say(s: Service, m: message.Message, kept: forward.Kept, age: Int, tcp: Bool) -> Text! {
-    if not s.rules.is_empty() {
+    let rules = try s.rules.get()
+    if not rules.is_empty() {
         for name in kept.leads_to() {
-            match s.rules.find(name) {
+            match rules.find(name) {
                 Some(h) => {
                     if h.blocked {
-                        let free = match s.rules.find(forward.dotted(m.queries[0].name)) { Some(own) => not own.blocked, None => false }
+                        let free = match rules.find(forward.dotted(m.queries[0].name)) { Some(own) => not own.blocked, None => false }
                         if not free { return s.no(m, h, tcp) }
                     }
                 }
@@ -169,8 +172,9 @@ fn Service.solve(s: Service, m: message.Message, tcp: Bool) -> Text! uses net.co
 
 // Gives the answer from memory, or lets the asker wait in line for another server.
 fn Service.work(s: Service, m: message.Message, who: Text, tcp: Bool) -> Option[Text]! uses net.connect, clock, random {
-    if not s.rules.is_empty() {
-        match s.rules.find(forward.dotted(m.queries[0].name)) { Some(h) => if h.blocked { return Option.Some(try s.no(m, h, tcp)) }, None => {} }
+    let rules = try s.rules.get()
+    if not rules.is_empty() {
+        match rules.find(forward.dotted(m.queries[0].name)) { Some(h) => if h.blocked { return Option.Some(try s.no(m, h, tcp)) }, None => {} }
     }
     match try s.cache.find(try forward.key(m), clock_ms()) { Some(f) => return Option.Some(try s.say(m, f.what, f.age, tcp)), None => {} }
     let done = try s.limits.within(who, packets_at_once(s.config) * 3 / 8, clock_ms(), fn() = s.solve(m, tcp))
@@ -260,34 +264,76 @@ fn open(c: config.Config, i: Int, packets: List[net.PacketListener], calls: List
 
 fn told(why: Text) uses io { print_error("trouble: {why}") }
 
-fn load(c: config.Config) -> filter.Rules! uses fs.read, random {
+// Reads all lists. `had`: those that are in use already. A list that `gcdns-lists` has not fetched yet does not hold up the start,
+// because without this resolver it could perhaps never be fetched.
+fn load(c: config.Config, had: List[filter.Count]) -> filter.Rules! uses fs.read, random {
     var lists: List[filter.Source] = []
     for f in c.filters {
+        if f.from != "" and not had.any(fn(h) = h.name == f.name) and not (files.exists(f.file) catch why { false }) { continue }
         let t = files.read_target(f.file, filter.LARGEST) catch why { fail "`filters`: {f.name}: {why}" }
         lists.push(filter.Source { name: f.name, text: t.data })
     }
     return filter.read(lists, try random.int(1, 1 << 60)) catch why { fail "`filters`: {why}" }
 }
-fn tell(rules: filter.Rules) uses io {
+fn tell(c: config.Config, rules: filter.Rules) uses io {
     for n in rules.counts { print("filter {n.name}: {n.rules} rules, {n.strange} lines not used") }
+    for f in c.filters { if not rules.counts.any(fn(n) = n.name == f.name) { print("filter {f.name}: not fetched yet, so it blocks nothing") } }
+}
+// What the files look like from outside. It changes when one of them does.
+fn looks(c: config.Config) -> Text uses fs.read {
+    var out = ""
+    for f in c.filters { out += (look_at(f.file) catch why { "none" }) + " " }
+    return out
+}
+fn look_at(path: Text) -> Text! uses fs.read {
+    let i = try files.target_info(path)
+    return "{i.device} {i.id} {i.size} {i.modified}"
+}
+// Takes changed lists on while the resolver runs. A file that still changes is left alone until it rests. If a list is not usable,
+// the old rules stay, all of them.
+fn Service.watch(s: Service, first: Text, ended: tasks.Shared[Bool]) -> ! uses io, fs.read, clock, random {
+    var known = first
+    var seen = first
+    while true {
+        for i in 0..WATCH / 500 {
+            if try ended.get() { return }
+            try tasks.sleep(500)
+        }
+        let now = looks(s.config)
+        if now != known and now == seen {
+            known = now
+            let new = load(s.config, (try s.rules.get()).counts) catch why {
+                told("{why}. The rules from before stay")
+                continue
+            }
+            try s.rules.set(new)
+            tell(s.config, new)
+        }
+        seen = now
+    }
 }
 
-fn serve(c: config.Config, rules: filter.Rules) -> ! uses io, net, clock, random {
+fn serve(c: config.Config, rules: filter.Rules, look: Text) -> ! uses io, fs.read, net, clock, random {
     var none: List[Int] = []
     for u in c.upstreams { none.push(0) }
-    try cache.open(c.cache, fn(k) = limits.open(c.rate, fn(l) = cookies.open(time.now().ns / time.SECOND, fn(jar) = tasks.share(none, fn(resting) -> ! {
-        let s = Service { config: c, cache: k, resting: resting, limits: l, jar: jar, rules: rules }
+    try cache.open(c.cache, fn(k) = limits.open(c.rate, fn(l) = cookies.open(time.now().ns / time.SECOND, fn(jar) = tasks.share(none, fn(resting) = tasks.share(rules, fn(shared) = tasks.share(false, fn(ended) -> ! {
+        let s = Service { config: c, cache: k, resting: resting, limits: l, jar: jar, rules: shared }
         try open(c, 0, [], [], fn(packets, calls) -> ! {
             print("ready: {c.listen.len} address(es), port {c.port}")
-            tell(rules)
+            tell(c, rules)
             var ways: List[Int] = []
-            for i in 0..packets.len * 2 { ways.push(i) }
+            for i in 0..packets.len * 2 + 1 { ways.push(i) }
             try tasks.map_at_most(ways.len, ways, fn(w) -> Bool! {
+                if w == packets.len * 2 {
+                    try s.watch(look, ended)
+                    return true
+                }
                 if w % 2 == 0 { try packets[w / 2].serve(4096, fn(p) = s.answer(p.data, p.address, false), told) } else { try calls[w / 2].serve(fn(l) = s.talk(l), told) }
+                try ended.set(true)
                 return true
             })
         })
-    }))))
+    }))))))
     print("stopped")
 }
 
@@ -295,10 +341,11 @@ fn main() -> ! uses io, fs.read, net, clock, random, env {
     let a = args()
     if a.len != 2 or not ["check", "serve"].contains(a[0]) { fail "use it as: gcdns check <file>, or gcdns serve <file>" }
     let c = config.read((try files.read_target(a[1], 1000000)).data) catch why { fail "{a[1]}: {why}" }
-    let rules = try load(c)
+    let look = looks(c)
+    let rules = try load(c, [])
     if a[0] == "check" {
-        tell(rules)
+        tell(c, rules)
         return print("{a[1]} is good: {c.listen.len} address(es), {c.allow.len} network(s), {c.upstreams.len} server(s)")
     }
-    try serve(c, rules)
+    try serve(c, rules, look)
 }

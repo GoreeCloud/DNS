@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=GoreeCloud DNS: fetches the lists once a day
+Documentation=https://github.com/GoreeCloud/DNS/blob/main/docs/filters.md
+
+[Timer]
+# Once a day. Not everybody at the same minute, for the sake of those who give the lists.
+OnCalendar=daily
+RandomizedDelaySec=6h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
