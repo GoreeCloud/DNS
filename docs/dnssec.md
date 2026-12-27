@@ -47,6 +47,18 @@ Release 1.26.3 of December 9, 2026, BSD license, built from the source of its ma
 
 On December 26, 2026, both programs also ran for less than a minute on private ports of one computer, with the real root. `example.com` and `nlnetlabs.nl` came back proven, domains without signatures without the mark, and `dnssec-failed.org`, which is broken on purpose, was refused. That trial and a slower test after it showed two faults, which are repaired: the resolver gave up on the validator too early, and Unbound by itself throws away every answer that took longer than 1.9 seconds.
 
+### A longer trial with the real internet
+
+`tests/service/trial.py` runs both programs on private ports, asks for 134 well-known names, and compares the answers with a public resolver that checks DNSSEC as well. On December 26, 2026, for 25 minutes on a home connection:
+
+- **1,340 questions compared with 1.1.1.1:** 1,326 were the same. In 10, all about `cdc.gov`, ours were proven and theirs were not. Two other public resolvers agreed with ours. Four failed twice in a row.
+- **Then 14,512 questions like in a home:** all got an answer, 95 of 100 within 146 ms, but 477 of them were a failure.
+- **The cause of most failures** was IPv6 that does not reach the internet. With `prefer-ip4`, 1 of 220 new questions failed, instead of 21 of 220. The one that is left came from comparing random capital letters, and works when it is asked again.
+- **Broken on purpose:** both domains were refused, one of them without a reason, because it took too long.
+- **Memory:** about 51 MB for both at the end.
+
+The whole trial was not repeated after this repair. When many questions were asked at once several times in a row, the connection stopped passing them on for a short while. So the program asks slowly now.
+
 ## Not there yet
 
-A longer trial with the real internet, automatic updates, and a warning when a new release repairs something. Unbound was not reviewed here. We rely on its makers, on the pinned release and on keeping it closed off.
+A trial in a home over days, automatic updates, and a warning when a new release repairs something. Unbound was not reviewed here. We rely on its makers, on the pinned release and on keeping it closed off.

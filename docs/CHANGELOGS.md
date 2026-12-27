@@ -5,6 +5,7 @@ Nothing has been released. The [product changelog](../CHANGELOG.md) covers the p
 ## 2026-12-26: services
 
 - Added [services for systemd](service.md) for the resolver and Unbound, a program that installs and removes them, and a test on a throwaway computer.
+- Fixed: with IPv6 addresses that do not reach the internet, every tenth new question failed. Found in a [trial with the real internet](dnssec.md), which `tests/service/trial.py` can repeat.
 - Added `tests/service/speed.py`, which measures how many remembered answers there are in a second.
 
 ## 2026-12-26: DNSSEC

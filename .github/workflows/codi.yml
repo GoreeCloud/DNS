@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: GoreeCloud/codi
-          ref: fec00bfb3277ccc6d022160ef021b90c03f03a27
+          ref: 0f03a911c69045cd4f27bd482b629e548ef9cbe9
           path: .codi-compiler
           persist-credentials: false
       - run: rustup toolchain install 1.99.1 --profile minimal
