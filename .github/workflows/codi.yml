@@ -64,7 +64,7 @@ jobs:
       # This part needs the internet. It fails if the programs don't run or nothing at all is answered.
       - run: |
           docker compose -f packaging/container/trial.yaml up -d validator resolver && sleep 5
-          docker compose -f packaging/container/trial.yaml run --rm asker python3 -B /asker/watch.py --hours 0.02 --every 0.5 | tee said
+          docker compose -f packaging/container/trial.yaml run --rm asker python3 -B /asker/tests/service/watch.py --hours 0.02 --every 0.5 | tee said
           test -z "$(docker ps --format '{{.Ports}}' | tr -d '\n')"
           grep '"until"' said | grep -q '"proven"'
           docker compose -f packaging/container/trial.yaml logs resolver validator

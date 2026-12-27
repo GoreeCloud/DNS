@@ -29,6 +29,6 @@ CMD ["/opt/gcdns/bin/gcdns", "serve", "/etc/gcdns/gcdns.json"]
 # Only for a trial: asks for well-known names for some days and counts.
 FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS asker
 RUN apt-get update -qq && apt-get upgrade -y -qq && apt-get install -y -qq --no-install-recommends python3-dnspython && rm -rf /var/lib/apt/lists/*
-COPY tests/service/trial.py tests/service/watch.py /asker/
+COPY tests/service/trial.py tests/service/watch.py /asker/tests/service/
 USER 65533:65533
-CMD ["python3", "-B", "/asker/watch.py"]
+CMD ["python3", "-B", "/asker/tests/service/watch.py"]
