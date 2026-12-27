@@ -1,6 +1,6 @@
 # Running it as a service
 
-For Linux with systemd. GoreeCloud DNS is a development version and runs nowhere yet. These files are tested on a throwaway computer in CI. Before it answers for a whole home, the DNS service that is there now needs a tested way back.
+For Linux, with systemd or in containers. GoreeCloud DNS is a development version and runs nowhere yet. These files are tested on a throwaway computer in CI. Before it answers for a whole home, the DNS service that is there now needs a tested way back.
 
 ## Install
 
@@ -25,6 +25,21 @@ Installing starts nothing, and changes no DNS settings of the computer. At first
 | `/etc/gcdns/gcdns.json` | Settings of the resolver. Only the administrator can read them |
 | `/etc/gcdns/unbound.conf` | Settings of Unbound |
 | `/var/lib/gcdns-unbound` | The key of the root, which Unbound renews by itself |
+
+## In a container instead
+
+`packaging/container` builds both programs from source into one image, with fixed revisions. `trial.yaml` runs them for a trial next to a DNS service that is in use: no port is opened on the computer, no device can ask, and a third container asks for well-known names and counts.
+
+```sh
+export REVISION=$(git rev-parse --short=12 HEAD)
+docker build -f packaging/container/Dockerfile --target service -t goreecloud-dns:$REVISION .
+docker build -f packaging/container/Dockerfile --target asker -t goreecloud-dns-asker:$REVISION .
+docker compose -f packaging/container/trial.yaml up -d
+docker logs -f goreecloud-dns-trial-asker-1            # one line for every hour, and one for every failure
+docker compose -f packaging/container/trial.yaml down -v   # takes everything away again
+```
+
+Each program runs as a user of its own, without any rights, and can't write anywhere except to the folder of the root key.
 
 ## Update and way back
 

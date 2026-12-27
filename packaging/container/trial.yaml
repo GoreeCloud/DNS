@@ -1,0 +1,42 @@
+# SPDX-License-Identifier: Apache-2.0
+# A trial next to a DNS service that is in use. The three containers share one closed network place. No port is opened on the computer,
+# and no device can ask. `REVISION` is the commit from which the images were built.
+name: goreecloud-dns-trial
+x-closed: &closed
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+  logging: { driver: json-file, options: { max-size: 5m, max-file: "3" } }
+services:
+  validator:
+    <<: *closed
+    image: goreecloud-dns:${REVISION:?}
+    user: "65532:65532"
+    command: ["/opt/gcdns/bin/validator.sh"]
+    volumes: ["root-key:/var/lib/gcdns-unbound"]
+    networks: [out]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 64
+  resolver:
+    <<: *closed
+    image: goreecloud-dns:${REVISION:?}
+    network_mode: service:validator
+    depends_on: [validator]
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 1024
+  asker:
+    <<: *closed
+    image: goreecloud-dns-asker:${REVISION:?}
+    network_mode: service:validator
+    depends_on: [resolver]
+    restart: on-failure
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 32
+networks:
+  out: { driver: bridge }
+volumes:
+  root-key: {}

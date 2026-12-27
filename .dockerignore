@@ -1,0 +1,7 @@
+*
+!src
+!packaging
+!tests/service/trial.py
+!tests/service/watch.py
+!LICENSE
+!THIRD_PARTY_NOTICES.md

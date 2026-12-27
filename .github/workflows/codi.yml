@@ -50,3 +50,24 @@ jobs:
       - run: venv/bin/python tests/service/interruption.py /opt/gcdns/sbin/unbound
       # The computer of a run is thrown away, so this may install services on it.
       - run: sudo THROWAWAY=yes venv/bin/python tests/service/installed.py ./gcdns
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: |
+          grep -q "$(sed -n 's/^ARG CODI=//p' packaging/container/Dockerfile)" .github/workflows/codi.yml
+          docker build -q -f packaging/container/Dockerfile --target service -t goreecloud-dns:ci .
+          docker build -q -f packaging/container/Dockerfile --target asker -t goreecloud-dns-asker:ci .
+      # This part needs the internet. It fails if the programs don't run or nothing at all is answered.
+      - run: |
+          docker compose -f packaging/container/trial.yaml up -d validator resolver && sleep 5
+          docker compose -f packaging/container/trial.yaml run --rm asker python3 -B /asker/watch.py --hours 0.02 --every 0.5 | tee said
+          test -z "$(docker ps --format '{{.Ports}}' | tr -d '\n')"
+          grep '"until"' said | grep -q '"proven"'
+          docker compose -f packaging/container/trial.yaml logs resolver validator
+          docker compose -f packaging/container/trial.yaml down -v
+        env:
+          REVISION: ci

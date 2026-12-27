@@ -52,7 +52,7 @@ On December 26, 2026, both programs also ran for less than a minute on private p
 `tests/service/trial.py` runs both programs on private ports, asks for 134 well-known names, and compares the answers with a public resolver that checks DNSSEC as well. On December 26, 2026, on a home connection, it found two faults in our settings of Unbound. Both are repaired:
 
 - **IPv6 that does not reach the internet.** Many homes have such addresses. Every tenth new question failed, because Unbound gives up after a number of tries. It asks over IPv4 first now.
-- **Interruptions.** After 150 seconds without a connection, Unbound called every server dead for up to 15 minutes. Now it answers again within a second. `tests/service/interruption.py` checks this in CI.
+- **Interruptions.** After 150 seconds without a connection, Unbound called every server dead for up to 15 minutes. Now it answers again within 2 seconds. `tests/service/interruption.py` checks this in CI.
 
 | | First trial | With both repairs |
 | --- | --- | --- |
