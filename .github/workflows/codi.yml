@@ -45,5 +45,7 @@ jobs:
           CODI_CC: gcc
           CODI_CFLAGS: "-fsanitize=thread -O1 -g"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libexpat1-dev libssl-dev
-      - run: JOBS=4 packaging/unbound/build.sh "$PWD/unbound"
-      - run: venv/bin/python tests/service/dnssec.py ./gcdns unbound/sbin/unbound unbound/sbin/unbound-checkconf
+      - run: sudo install -d -o "$USER" /opt/gcdns && JOBS=4 packaging/unbound/build.sh /opt/gcdns
+      - run: venv/bin/python tests/service/dnssec.py ./gcdns /opt/gcdns/sbin/unbound /opt/gcdns/sbin/unbound-checkconf
+      # The computer of a run is thrown away, so this may install services on it.
+      - run: sudo THROWAWAY=yes venv/bin/python tests/service/installed.py ./gcdns

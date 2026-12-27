@@ -12,9 +12,10 @@ This is a development version. It is tested with made-up zones, and is not deplo
 ## Set it up
 
 ```sh
-packaging/unbound/build.sh /opt/gcdns-unbound        # builds exactly the release that was checked
-/opt/gcdns-unbound/sbin/unbound-checkconf packaging/unbound/unbound.conf
+packaging/unbound/build.sh /opt/gcdns        # builds exactly the release that was checked
 ```
+
+[Running it as a service](service.md) has the rest.
 
 In the file of `gcdns`, the only server is Unbound:
 
@@ -48,4 +49,4 @@ On December 26, 2026, both programs also ran for less than a minute on private p
 
 ## Not there yet
 
-A longer trial with the real internet, a service file, automatic updates, and a warning when a new release repairs something. Unbound was not reviewed here. We rely on its makers, on the pinned release and on keeping it closed off.
+A longer trial with the real internet, automatic updates, and a warning when a new release repairs something. Unbound was not reviewed here. We rely on its makers, on the pinned release and on keeping it closed off.

@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0
+[Unit]
+Description=GoreeCloud DNS: checks DNSSEC with Unbound
+Documentation=https://github.com/GoreeCloud/DNS/blob/main/docs/dnssec.md
+Wants=network-online.target
+After=network-online.target
+Before=gcdns.service
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=exec
+# Writes the key of the root before the first start, and looks whether it is still right. Unbound renews it afterwards. This one may
+# fail without a connection. Unbound does not start without a key.
+ExecStartPre=-/opt/gcdns/sbin/unbound-anchor -a /var/lib/gcdns-unbound/root.key
+ExecStartPre=/opt/gcdns/sbin/unbound-checkconf /etc/gcdns/unbound.conf
+ExecStart=/opt/gcdns/sbin/unbound -d -c /etc/gcdns/unbound.conf
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+
+# A user that exists only while it runs, with no rights and one folder.
+DynamicUser=yes
+StateDirectory=gcdns-unbound
+StateDirectoryMode=0700
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectClock=yes
+ProtectHostname=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+RemoveIPC=yes
+UMask=0077
+LimitCORE=0
+LimitNOFILE=4096
+MemoryMax=512M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target
