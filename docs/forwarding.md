@@ -49,7 +49,15 @@ The part of the server is 4 bytes with the time, and 28 bytes from `std.sealing`
 
 ### Speed
 
-Measured once on December 26, 2026, before limits and cookies were added, on a four-core laptop that was very busy with other work, so this is not a comparison with other products: 6,993 remembered answers a second, half of them within 0.2 ms when asked one after another, and less than 5 MB of memory. The goal in the plan is 10,000 a second.
+Measured with `tests/service/speed.py` on December 26, 2026, on a four-core laptop that was very busy with other work. So this is not a comparison with other products. All answers were remembered and marked as proven, and none was lost or wrong.
+
+| Asked | Answers in a second | Half within | 95 of 100 within |
+| --- | --- | --- | --- |
+| 64 questions at once | 17,152 | 3.4 ms | 7.3 ms |
+| 16 questions at once | 17,897 | 0.6 ms | 2.6 ms |
+| One after another | 5,699 to 8,155 | 0.1 ms | 0.2 to 0.5 ms |
+
+This needs a Codi in which [those who serve take turns](https://github.com/GoreeCloud/codi/pull/52). Before that, it was 5,663 a second with 64 questions at once. The goal in the plan is 10,000 a second on reference hardware, where it was not measured yet.
 
 ## Not there yet
 

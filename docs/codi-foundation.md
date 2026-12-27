@@ -22,3 +22,5 @@ Tests establish a real temporary IPv4 loopback TCP listener on an OS-assigned po
 Hosted run 51958512875 failed to compile generated C: the accept4 declaration is hidden without the GNU feature-test macro. Clang 18 reproduced the error locally under strict implicit-declaration diagnostics. Both GCC 13 and Clang 18 passed all eight fixture tests after setting CODI_CFLAGS to -D_GNU_SOURCE -Werror=implicit-function-declaration. This scoped CI workaround does not suppress diagnostics or change the pinned compiler. Permanent correction and full regression qualification are tracked in [Codi issue #44](https://github.com/GoreeCloud/codi/issues/44). Hosted success must be independently verified at the corrected head.
 
 Update, December 26, 2026: the correction and packets over UDP are on the main branch of Codi, revision `fec00bfb3277ccc6d022160ef021b90c03f03a27`. This repository uses that revision, and the workaround is gone.
+
+Update, December 27, 2026: this repository uses revision `0f03a911c69045cd4f27bd482b629e548ef9cbe9` (0.0.34 and later work), in which those who serve take turns.

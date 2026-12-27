@@ -2,6 +2,13 @@
 
 Nothing has been released. The [product changelog](../CHANGELOG.md) covers the plan, this page covers the code.
 
+## 2026-12-26: services
+
+- Added [services for systemd](service.md) for the resolver and Unbound, a program that installs and removes them, and a test on a throwaway computer.
+- Fixed: after an interruption of the connection, new names could fail for up to 15 minutes.
+- Fixed: with IPv6 addresses that do not reach the internet, every tenth new question failed. Found in a [trial with the real internet](dnssec.md), which `tests/service/trial.py` can repeat.
+- Added `tests/service/speed.py`, which measures how many remembered answers there are in a second.
+
 ## 2026-12-26: DNSSEC
 
 - Added [DNSSEC](dnssec.md) with Unbound 1.26.3 behind the resolver, built from a pinned file, with settings and a test with made-up zones.

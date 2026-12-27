@@ -19,3 +19,6 @@ Each asker gets a share, and cookies show that an address is real. See [forwardi
 
 ## Development increment: DNSSEC
 Unbound checks DNSSEC behind the resolver. See [DNSSEC](docs/dnssec.md). Not released or deployed.
+
+## Development increment: services
+Both programs can run as services with systemd. See [service](docs/service.md). Not released or deployed.

@@ -13,7 +13,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           repository: GoreeCloud/codi
-          ref: fec00bfb3277ccc6d022160ef021b90c03f03a27
+          ref: 0f03a911c69045cd4f27bd482b629e548ef9cbe9
           path: .codi-compiler
           persist-credentials: false
       - run: rustup toolchain install 1.99.1 --profile minimal
@@ -45,5 +45,8 @@ jobs:
           CODI_CC: gcc
           CODI_CFLAGS: "-fsanitize=thread -O1 -g"
       - run: sudo apt-get update -qq && sudo apt-get install -y -qq libexpat1-dev libssl-dev
-      - run: JOBS=4 packaging/unbound/build.sh "$PWD/unbound"
-      - run: venv/bin/python tests/service/dnssec.py ./gcdns unbound/sbin/unbound unbound/sbin/unbound-checkconf
+      - run: sudo install -d -o "$USER" /opt/gcdns && JOBS=4 packaging/unbound/build.sh /opt/gcdns
+      - run: venv/bin/python tests/service/dnssec.py ./gcdns /opt/gcdns/sbin/unbound /opt/gcdns/sbin/unbound-checkconf
+      - run: venv/bin/python tests/service/interruption.py /opt/gcdns/sbin/unbound
+      # The computer of a run is thrown away, so this may install services on it.
+      - run: sudo THROWAWAY=yes venv/bin/python tests/service/installed.py ./gcdns
